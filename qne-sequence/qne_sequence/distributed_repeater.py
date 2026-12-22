@@ -37,6 +37,7 @@ follow the Werner chain law F = (1 + 3·f^L)/4. Skipping the correction
 
 from __future__ import annotations
 
+import math
 from time import sleep
 
 import numpy as np
@@ -57,6 +58,13 @@ ROLES = {"alice": 0, "bob": 1, "repeater": 2}
 _SERVE_TIMEOUT = 60.0               # accept window per listener (K links come up serially)
 
 
+def _modeled_time_s(rpc) -> float | None:
+    """Current modeled node time (seconds), or ``None`` outside logical mode."""
+    if not getattr(rpc, "logical", False):
+        return None
+    return float(rpc.logical_ps) * 1e-12
+
+
 def run_repeater_node(role: int, name: str, host: str, *, port_ab: int,
                       port_ar: int = 0, port_rb: int = 0,
                       num_stations: int = 1, station_index: int = 1,
@@ -72,7 +80,8 @@ def run_repeater_node(role: int, name: str, host: str, *, port_ab: int,
                       repeater_host: str | None = None,
                       repeater_hosts: list[str] | None = None,
                       channel_delay: int = 0,
-                      logical_clock: bool = False) -> dict:
+                      logical_clock: bool = False,
+                      memory_t2: float | None = None) -> dict:
     """Run one node of the N-process repeater chain; return its result dict.
 
     Start order (listeners first): bob, stations, alice — though ``Link.connect``
@@ -193,7 +202,7 @@ def run_repeater_node(role: int, name: str, host: str, *, port_ab: int,
             sleep(0.5 + 0.25 * num_stations)
             result = _run_alice(rpc_stations, rpc_b, num_pairs, fidelity,
                                 loss_probability, mode, sample_fraction, seed,
-                                do_reconcile, fk_eps)
+                                do_reconcile, fk_eps, memory_t2)
     finally:
         for link in links:
             link.close()
@@ -220,8 +229,15 @@ def run_repeater_node(role: int, name: str, host: str, *, port_ab: int,
         # per-link Werner weight w (the ``fidelity`` knob) and the corresponding
         # single-link Bell-state fidelity (3w+1)/4; end-to-end predictions below
         "werner_w": fidelity,
+        "t_mem": (float(memory_t2) if memory_t2 and memory_t2 > 0.0 else None),
         "bell_fidelity_link": (3.0 * fidelity + 1.0) / 4.0,
     })
+    base_w = fidelity ** (num_stations + 1)
+    result.setdefault("mean_modeled_wait_s", 0.0)
+    result.setdefault("max_modeled_wait_s", 0.0)
+    result.setdefault("werner_w_eff", base_w)
+    result.setdefault("qber_pred_eff", (1.0 - base_w) / 2.0)
+    result.setdefault("chsh_pred_eff", 2.0 * math.sqrt(2.0) * base_w)
     if role == ROLES["repeater"]:
         result["station_index"] = station_index
     return result
@@ -236,12 +252,13 @@ def _herald_hist(heralds) -> dict:
 
 
 def _run_alice(rpc_stations, rpc_b, num_pairs, fidelity, loss_probability, mode,
-               sample_fraction, seed, do_reconcile, fk_eps):
+               sample_fraction, seed, do_reconcile, fk_eps,
+               memory_t2: float | None):
     spec = _MODES[mode]
     key_codes = set(spec["key"])
     num_stations = len(rpc_stations)
     num_links = num_stations + 1
-    svc = QuantumStateService(seed=seed)
+    svc = QuantumStateService(seed=seed, memory_t2=memory_t2)
     loss_rng = np.random.default_rng(seed + 77)
     a_rng = np.random.default_rng(seed + 101)
 
@@ -251,22 +268,32 @@ def _run_alice(rpc_stations, rpc_b, num_pairs, fidelity, loss_probability, mode,
     swap_pairs: list[list[list[int]]] = [[] for _ in range(num_stations)]
     a_end_ids: list[int] = []              # a_1 — Alice's end qubit
     b_end_ids: list[int] = []              # b_L — Bob's end qubit
+    pair_wait_s: list[float] = []
     for _ in range(num_pairs):
         if loss_probability > 0.0 and any(
                 loss_rng.random() < loss_probability for _ in range(num_links)):
             continue
-        pairs = [svc.register.create_bell_pair(fidelity) for _ in range(num_links)]
+        born = _modeled_time_s(rpc_b)
+        made = svc.create_pairs(num_links, fidelity=fidelity, current_time=born)
+        pairs = list(zip(made["a_ids"], made["b_ids"]))
         for i in range(num_stations):
             swap_pairs[i].append([int(pairs[i][1]), int(pairs[i + 1][0])])
         a_end_ids.append(pairs[0][0])
         b_end_ids.append(pairs[-1][1])
+        pair_wait_s.append(0.0)
     n_del = len(a_end_ids)
 
     # Alice measures her end first (delayed-choice: order doesn't change the
     # heralded statistics) and announces her codes — public after measurement.
     a_codes = a_rng.choice(np.array(spec["alice"]), size=n_del)
-    a_bits = [svc.measure(a_end_ids[k], _ANGLE[int(a_codes[k])])
-              for k in range(n_del)]
+    t_alice_meas = _modeled_time_s(rpc_b)
+    a_bits = []
+    for k in range(n_del):
+        wait_s = svc.modeled_wait(int(a_end_ids[k]), t_alice_meas)
+        if wait_s is not None:
+            pair_wait_s[k] += wait_s
+        a_bits.append(svc.measure(a_end_ids[k], _ANGLE[int(a_codes[k])],
+                                  current_time=t_alice_meas))
 
     for i, rpc in enumerate(rpc_stations):
         rpc.send("PLAN_R", {"swap_pairs": swap_pairs[i]})
@@ -280,17 +307,32 @@ def _run_alice(rpc_stations, rpc_b, num_pairs, fidelity, loss_probability, mode,
     # index order just keeps the run deterministic.
     for rpc in rpc_stations:
         req = rpc.recv("BSM_REQ")
-        heralds = [list(svc.bell_measure(int(q1), int(q2))) for q1, q2 in req["pairs"]]
-        rpc.send("BSM_RESP", {"heralds": heralds})
+        t_swap = req.get("current_time")
+        heralds = []
+        for k, (q1, q2) in enumerate(req["pairs"]):
+            w1 = svc.modeled_wait(int(q1), t_swap)
+            w2 = svc.modeled_wait(int(q2), t_swap)
+            if w1 is not None:
+                pair_wait_s[k] += w1
+            if w2 is not None:
+                pair_wait_s[k] += w2
+            heralds.append(list(svc.bell_measure(int(q1), int(q2),
+                                                 current_time=t_swap)))
+        rpc.send("BSM_RESP", {"heralds": heralds}, timed=False)
 
     # Serve Bob's heralded corrections + measurements in one batch.
     req = rpc_b.recv("CORR_MEAS_REQ")
+    t_bob_meas = req.get("current_time")
     outcomes = []
-    for qid, x, z, code in req["reqs"]:
+    for k, (qid, x, z, code) in enumerate(req["reqs"]):
+        wait_s = svc.modeled_wait(int(qid), t_bob_meas)
+        if wait_s is not None:
+            pair_wait_s[k] += wait_s
         if x or z:
             svc.apply_correction(int(qid), int(x), int(z))
-        outcomes.append(svc.measure(int(qid), _ANGLE[int(code)]))
-    rpc_b.send("CORR_MEAS_RESP", {"outcomes": outcomes})
+        outcomes.append(svc.measure(int(qid), _ANGLE[int(code)],
+                                    current_time=t_bob_meas))
+    rpc_b.send("CORR_MEAS_RESP", {"outcomes": outcomes}, timed=False)
 
     # From here on the flow is the E91 one: sample QBER, CHSH, Cascade + PA.
     rec = rpc_b.recv("RECONCILE")
@@ -314,6 +356,15 @@ def _run_alice(rpc_stations, rpc_b, num_pairs, fidelity, loss_probability, mode,
     alice_key = bits_to_int([a_bits[k] for k in key_only])
     secure_fraction = BB84Protocol.secure_key_fraction(qest.qber)
 
+    mean_wait = float(np.mean(pair_wait_s)) if pair_wait_s else 0.0
+    max_wait = float(max(pair_wait_s)) if pair_wait_s else 0.0
+    base_w = fidelity ** num_links
+    if svc.memory_enabled and pair_wait_s:
+        pair_w = [base_w * math.exp(-wait_s / svc.memory_t2) for wait_s in pair_wait_s]
+        w_eff = float(np.mean(pair_w))
+    else:
+        w_eff = base_w
+
     summary = {"qber": qest.qber, "qber_ci": list(qest.confidence_interval),
                "num_sampled": qest.num_sampled, "chsh_s": chsh_s,
                "chsh_pairs": chsh_n, "sifted_bits": len(key_pos),
@@ -323,7 +374,12 @@ def _run_alice(rpc_stations, rpc_b, num_pairs, fidelity, loss_probability, mode,
                "swaps": n_del * num_stations,
                "qber_pred": chain_qber(fidelity, num_links),
                "fidelity_pred": chain_fidelity(fidelity, num_links),
-               "chsh_pred": chain_chsh(fidelity, num_links)}
+               "chsh_pred": chain_chsh(fidelity, num_links),
+               "mean_modeled_wait_s": mean_wait,
+               "max_modeled_wait_s": max_wait,
+               "werner_w_eff": w_eff,
+               "qber_pred_eff": (1.0 - w_eff) / 2.0,
+               "chsh_pred_eff": 2.0 * math.sqrt(2.0) * w_eff}
     rpc_b.send("SUMMARY", summary)
 
     reconciled = False
@@ -387,8 +443,9 @@ def _run_bob(rpc_a, rpc_stations, num_pairs, mode, sample_fraction, seed,
         if not apply_correction:
             x = z = 0
         reqs.append([int(end_ids[k]), x, z, b_codes[k]])
-    b_bits = rpc_a.call("CORR_MEAS_REQ", {"reqs": reqs},
-                        expected="CORR_MEAS_RESP")["outcomes"]
+    b_bits = rpc_a.call("CORR_MEAS_REQ",
+                        {"reqs": reqs, "current_time": _modeled_time_s(rpc_a)},
+                        expected="CORR_MEAS_RESP", timed=False)["outcomes"]
 
     key_pos = _key_positions(a_codes, b_codes, [True] * n_del, key_codes)
     n_sample = BB84Protocol.sample_size(len(key_pos), sample_fraction)
@@ -450,7 +507,9 @@ def _run_repeater(rpc_a, rpc_b):
     Identical for any chain length — a station only knows its own segment.
     """
     plan = rpc_a.recv("PLAN_R")
-    heralds = rpc_a.call("BSM_REQ", {"pairs": plan["swap_pairs"]},
-                         expected="BSM_RESP")["heralds"]
+    heralds = rpc_a.call("BSM_REQ",
+                         {"pairs": plan["swap_pairs"],
+                          "current_time": _modeled_time_s(rpc_a)},
+                         expected="BSM_RESP", timed=False)["heralds"]
     rpc_b.send("HERALDS", {"heralds": heralds})
     return {"swaps": len(heralds), "heralds": _herald_hist(heralds)}

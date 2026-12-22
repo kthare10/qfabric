@@ -61,6 +61,7 @@ from dataclasses import dataclass, field
 import numpy as np
 
 from qne.bb84 import BB84Protocol
+from qne.eve import PNSEve
 
 # Default intensity set (matches the reference decoy sweep). NOTE: vacuum is a
 # NEAR-vacuum; see the module docstring caveat on the Y0 estimator and e1 bound.
@@ -84,6 +85,22 @@ def analytic_gain(mu: float, eta: float, p_dc: float = 1e-6) -> float:
     with Y0 = p_dc).
     """
     return float(np.clip(1.0 - (1.0 - p_dc) * np.exp(-eta * mu), 0.0, 1.0))
+
+
+def channel_efficiency(distance_km: float, alpha_db_per_km: float,
+                       detector_efficiency: float = 1.0) -> float:
+    """Effective η = detector_efficiency · 10^(−α·L/10), clipped to [0,1]."""
+    eta = float(detector_efficiency) * 10 ** (-(float(alpha_db_per_km) * float(distance_km)) / 10.0)
+    return float(np.clip(eta, 0.0, 1.0))
+
+
+def naive_signal_key_rate(gain_signal: float, qber_signal: float, f_ec: float = 1.16) -> float:
+    """Naive no-decoy key-rate estimate: treat every signal detection as single-photon."""
+    q = 0.5
+    h = BB84Protocol.binary_entropy
+    if gain_signal <= 0.0 or qber_signal >= 0.5:
+        return 0.0
+    return max(0.0, q * gain_signal * (1.0 - h(qber_signal) - f_ec * h(qber_signal)))
 
 
 def decoy_state_key_rate(gains: dict, qbers: dict, intensities: dict,
@@ -160,29 +177,47 @@ def decoy_state_key_rate(gains: dict, qbers: dict, intensities: dict,
 
 
 def simulate_intensity(mu: float, eta: float, noise: float, num_pulses: int,
-                       p_dc: float = 1e-6, rng: np.random.Generator | None = None
-                       ) -> tuple[float, float]:
+                       p_dc: float = 1e-6, rng: np.random.Generator | None = None,
+                       eve: PNSEve | None = None,
+                       return_counts: bool = False) -> tuple[float, float] | tuple[float, float, dict]:
     """Monte-Carlo the (gain, QBER) of a weak-coherent channel at intensity μ.
 
-    Each pulse: n ~ Poisson(μ); detected with detection_probability(n). A detected
-    pulse carries a bit error with prob noise/2 (depolarizing misalignment) if a
-    photon was present, or 0.5 if it was a dark count (n == 0). Returns
-    (detected/total, errors/detected).
+    Each pulse: n ~ Poisson(μ). Without Eve, detection uses
+    ``detection_probability(n, eta)``. With PNSEve, Eve applies per-n blocking and
+    Bob gets either a non-empty pulse over Eve's lossless forward link (detected) or
+    vacuum (dark-count only). A detected pulse carries a bit error with prob noise/2
+    if a photon was present, or 0.5 if it was a dark count. Returns (gain, qber)
+    and, when ``return_counts`` is true, detection/error/Eve-known counters.
     """
     if rng is None:
         rng = np.random.default_rng()
     ns = rng.poisson(mu, size=num_pulses)
     detected = 0
     errors = 0
+    eve_known = 0
     for n in ns:
-        p_det = detection_probability(int(n), eta, p_dc)
+        n_emit = int(n)
+        n_arrive = n_emit
+        eve_knows = False
+        if eve is not None:
+            n_arrive, eve_knows = eve.intercept_photon_number(n_emit)
+            p_det = 1.0 if n_arrive > 0 else p_dc
+        else:
+            p_det = detection_probability(n_emit, eta, p_dc)
         if rng.random() < p_det:
             detected += 1
-            p_err = 0.5 if n == 0 else noise / 2.0
+            eve_known += int(eve_knows)
+            p_err = 0.5 if n_arrive == 0 else noise / 2.0
             if rng.random() < p_err:
                 errors += 1
     gain = detected / num_pulses if num_pulses else 0.0
     qber = errors / detected if detected else 0.0
+    if return_counts:
+        return gain, qber, {
+            "detected": int(detected),
+            "errors": int(errors),
+            "eve_known": int(eve_known),
+        }
     return gain, qber
 
 
@@ -197,6 +232,9 @@ class DecoyResult:
     Y1_lower: float
     e1_upper: float
     Q1: float
+    naive_key_rate: float = 0.0
+    eve_known_fraction: float = 0.0
+    eve: str = "none"
     detected_signal: int = 0
     extra: dict = field(default_factory=dict)
 
@@ -204,19 +242,66 @@ class DecoyResult:
 def run_decoy_experiment(eta: float, noise: float, *,
                          intensities: dict | None = None, num_pulses: int = 20000,
                          p_dc: float = 1e-6, f_ec: float = 1.16,
-                         seed: int = 0) -> DecoyResult:
-    """Simulate a 3-intensity decoy run and compute the decoy secure key rate."""
+                         seed: int = 0, eve: str = "none") -> DecoyResult:
+    """Simulate a 3-intensity decoy run and compute key-rate estimates.
+
+    ``secure_key_rate`` is the Ma-Qi-Zhao-Lo/GLLP decoy estimate.
+    ``naive_key_rate`` treats all signal detections as single-photon (no decoys).
+    """
     intensities = dict(intensities or DEFAULT_INTENSITIES)
+    eve_mode = str(eve or "none").strip().lower()
+    if eve_mode not in {"none", "pns"}:
+        raise ValueError(f"Unsupported eve model: {eve!r}")
+
     rng = np.random.default_rng(seed)
+    pns_eve = None
+    if eve_mode == "pns":
+        pns_eve = PNSEve(
+            signal_mu=float(intensities["signal"]),
+            target_signal_gain=analytic_gain(float(intensities["signal"]), eta, p_dc=p_dc),
+            p_dc=p_dc,
+            seed=seed + 991,
+        )
+
     gains, qbers = {}, {}
+    intensity_counts: dict[str, dict] = {}
     for label, mu in intensities.items():
-        gains[label], qbers[label] = simulate_intensity(
-            mu, eta, noise, num_pulses, p_dc=p_dc, rng=rng)
+        sim = simulate_intensity(
+            mu,
+            eta,
+            noise,
+            num_pulses,
+            p_dc=p_dc,
+            rng=rng,
+            eve=pns_eve,
+            return_counts=True,
+        )
+        gains[label], qbers[label], intensity_counts[label] = sim
+
     r = decoy_state_key_rate(gains, qbers, intensities, f_ec=f_ec)
+    naive = naive_signal_key_rate(gains["signal"], qbers["signal"], f_ec=f_ec)
+    signal_detected = intensity_counts["signal"]["detected"]
+    eve_known_fraction = (
+        intensity_counts["signal"]["eve_known"] / signal_detected if signal_detected else 0.0
+    )
+
+    extra = {
+        "Y0": r["Y0"],
+        "f_ec": f_ec,
+        "p_dc": p_dc,
+        "num_pulses": num_pulses,
+        "intensity_counts": intensity_counts,
+        "naive_key_rate": float(naive),
+        "eve": eve_mode,
+    }
+    if pns_eve is not None:
+        extra["eve_stats"] = pns_eve.stats
+
     return DecoyResult(
         eta=eta, noise=noise, intensities=intensities, gains=gains, qbers=qbers,
         secure_key_rate=r["secure_key_rate"], Y1_lower=r["Y1_lower"],
         e1_upper=r["e1_upper"], Q1=r["Q1"],
-        detected_signal=int(round(gains["signal"] * num_pulses)),
-        extra={"Y0": r["Y0"], "f_ec": f_ec, "p_dc": p_dc, "num_pulses": num_pulses},
+        naive_key_rate=float(naive), eve_known_fraction=float(eve_known_fraction), eve=eve_mode,
+        detected_signal=int(signal_detected),
+        extra=extra,
     )

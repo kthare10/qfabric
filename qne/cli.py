@@ -20,11 +20,13 @@
 Usage:
     python -m qne.cli alice --config scenario.yml --interface veth1 --bob-host 127.0.0.1
     python -m qne.cli bob   --config scenario.yml --interface veth3
+    python -m qne.cli decoy --eve pns --distance-km 50
 """
 
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import sys
 
@@ -117,6 +119,31 @@ def create_parser() -> argparse.ArgumentParser:
         "--output", "-o", help="Output JSON file for metrics"
     )
 
+    # Decoy analysis subcommand (model-level; no raw-path Eve injection)
+    decoy_parser = subparsers.add_parser(
+        "decoy",
+        help="Run decoy-state Monte Carlo analysis",
+    )
+    decoy_parser.add_argument("--eta", type=float, default=None,
+                              help="effective eta (channel*detector); overrides distance/alpha")
+    decoy_parser.add_argument("--distance-km", type=float, default=50.0,
+                              help="fiber length in km (used when --eta is omitted)")
+    decoy_parser.add_argument("--alpha-db-per-km", type=float, default=0.2,
+                              help="fiber attenuation alpha in dB/km")
+    decoy_parser.add_argument("--detector-efficiency", type=float, default=1.0,
+                              help="detector efficiency multiplier in eta")
+    decoy_parser.add_argument("--noise", type=float, default=0.02,
+                              help="depolarizing misalignment parameter")
+    decoy_parser.add_argument("--num-pulses", type=int, default=20000)
+    decoy_parser.add_argument("--seed", type=int, default=0)
+    decoy_parser.add_argument("--eve", choices=["none", "pns"], default="none")
+    decoy_parser.add_argument("--mu-signal", type=float, default=0.6)
+    decoy_parser.add_argument("--mu-decoy", type=float, default=0.1)
+    decoy_parser.add_argument("--mu-vacuum", type=float, default=0.001)
+    decoy_parser.add_argument("--f-ec", type=float, default=1.16,
+                              help="error-correction inefficiency")
+    decoy_parser.add_argument("--output", "-o", help="Output JSON file for result")
+
     return parser
 
 
@@ -194,6 +221,57 @@ def _run_bob(args: argparse.Namespace) -> None:
         print(f"Metrics saved to {args.output}")
 
 
+def _run_decoy(args: argparse.Namespace) -> None:
+    from qne.decoy import channel_efficiency, run_decoy_experiment
+
+    intensities = {
+        "signal": float(args.mu_signal),
+        "decoy": float(args.mu_decoy),
+        "vacuum": float(args.mu_vacuum),
+    }
+    eta = (
+        float(args.eta)
+        if args.eta is not None
+        else channel_efficiency(
+            distance_km=float(args.distance_km),
+            alpha_db_per_km=float(args.alpha_db_per_km),
+            detector_efficiency=float(args.detector_efficiency),
+        )
+    )
+    result = run_decoy_experiment(
+        eta=eta,
+        noise=float(args.noise),
+        intensities=intensities,
+        num_pulses=int(args.num_pulses),
+        f_ec=float(args.f_ec),
+        seed=int(args.seed),
+        eve=args.eve,
+    )
+
+    out = {
+        "eta": result.eta,
+        "noise": result.noise,
+        "eve": result.eve,
+        "intensities": result.intensities,
+        "gains": result.gains,
+        "qbers": result.qbers,
+        "Y1_lower": result.Y1_lower,
+        "e1_upper": result.e1_upper,
+        "Q1": result.Q1,
+        "secure_key_rate": result.secure_key_rate,
+        "naive_key_rate": result.naive_key_rate,
+        "eve_known_fraction": result.eve_known_fraction,
+        "extra": result.extra,
+    }
+
+    if args.output:
+        with open(args.output, "w") as f:
+            json.dump(out, f, indent=2)
+        print(f"Result saved to {args.output}")
+    else:
+        print(json.dumps(out, indent=2))
+
+
 def main() -> None:
     parser = create_parser()
     args = parser.parse_args()
@@ -202,6 +280,8 @@ def main() -> None:
         _run_alice(args)
     elif args.role == "bob":
         _run_bob(args)
+    elif args.role == "decoy":
+        _run_decoy(args)
 
 
 if __name__ == "__main__":

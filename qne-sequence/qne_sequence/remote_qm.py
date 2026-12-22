@@ -129,9 +129,16 @@ class RpcChannel:
             self.max_lateness_ns = max(self.max_lateness_ns, -wait_ns)
         return frame
 
-    def send(self, kind: str, body: dict) -> None:
+    def send(self, kind: str, body: dict, timed: bool = True) -> None:
+        """Send a frame. ``timed=False`` marks an access to the MODELED quantum
+        layer (the shared register: BSM, measurement of a stored qubit) rather
+        than a classical message: it carries no timestamp, so it neither costs
+        modeled channel delay nor advances the receiver's clock, and it is not
+        counted by the lateness certificate. Classical messages stay timed."""
         frame: dict = {_TAG: kind, "body": body}
-        if self.logical:
+        if not timed:
+            pass
+        elif self.logical:
             if self.delay_ps > 0:
                 frame["_ts"] = self.clock.ps        # simulation clock, not wall clock
         elif self.delay_ns > 0:
@@ -150,8 +157,9 @@ class RpcChannel:
         frame = self._paced(self._q.get(timeout=timeout))
         return frame.get(_TAG), frame["body"]
 
-    def call(self, kind: str, body: dict, expected: str, timeout: float = 120.0) -> dict:
-        self.send(kind, body)
+    def call(self, kind: str, body: dict, expected: str, timeout: float = 120.0,
+             timed: bool = True) -> dict:
+        self.send(kind, body, timed=timed)
         return self.recv(expected, timeout=timeout)
 
 
@@ -161,8 +169,12 @@ class RemoteQuantumManager:
     def __init__(self, rpc: RpcChannel):
         self.rpc = rpc
 
-    def measure_batch(self, requests: list[tuple[int, int]]) -> list[int]:
+    def measure_batch(self, requests: list[tuple[int, int]],
+                      current_time: float | None = None) -> list[int]:
         """requests: list of (qubit_id, angle_code). Returns outcomes in order."""
-        resp = self.rpc.call("MEASURE_REQ", {"reqs": [[int(q), int(c)] for q, c in requests]},
-                             expected="MEASURE_RESP")
+        body = {"reqs": [[int(q), int(c)] for q, c in requests]}
+        if current_time is not None:
+            body["current_time"] = float(current_time)
+        resp = self.rpc.call("MEASURE_REQ", body,
+                             expected="MEASURE_RESP", timed=False)
         return resp["outcomes"]

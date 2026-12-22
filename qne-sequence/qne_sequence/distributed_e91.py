@@ -18,6 +18,7 @@ at the shared un-sampled key positions, so the raw key never transits the link
 
 from __future__ import annotations
 
+import math
 import numpy as np
 
 from qne.bb84 import BB84Protocol
@@ -27,6 +28,13 @@ from .reconcile_link import (KeyVerificationError, bits_to_int, drive_cascade,
                              serve_parities)
 from .e91 import _ANGLE, _MODES, _CHSH, chsh_value
 from .listener import Link, lookahead_report
+
+
+def _modeled_time_s(rpc) -> float | None:
+    """Current modeled node time (seconds), or ``None`` outside logical mode."""
+    if not getattr(rpc, "logical", False):
+        return None
+    return float(rpc.logical_ps) * 1e-12
 
 
 def _key_positions(a_codes, b_codes, surviving, key_codes):
@@ -47,7 +55,8 @@ def run_e91_node(role: int, name: str, peer: str, host: str, port: int, *,
                  classical_iface: str | None = None,
                  src_mac: str | None = None,
                  dst_mac: str | None = None,
-                 logical_clock: bool = False) -> dict:
+                 logical_clock: bool = False,
+                 memory_t2: float | None = None) -> dict:
     """Run one side of a distributed E91/BBM92 session; return the result dict.
 
     ``channel_delay`` (ps) turns on lookahead pacing: every classical message is
@@ -86,7 +95,7 @@ def run_e91_node(role: int, name: str, peer: str, host: str, port: int, *,
         if role == 0:
             result = _run_alice(rpc, spec, key_codes, num_pairs, fidelity,
                                 loss_probability, mode, sample_fraction, seed,
-                                do_reconcile, fk_eps)
+                                do_reconcile, fk_eps, memory_t2)
         else:
             result = _run_bob(rpc, spec, key_codes, num_pairs, mode,
                               sample_fraction, seed, do_reconcile, cascade_passes,
@@ -114,20 +123,33 @@ def run_e91_node(role: int, name: str, peer: str, host: str, port: int, *,
                    # the ``fidelity`` knob is the Werner weight w; the Bell-state
                    # fidelity <Phi+|rho|Phi+> = (3w+1)/4 is what an experiment quotes
                    "werner_w": fidelity,
+                   "t_mem": (float(memory_t2) if memory_t2 and memory_t2 > 0.0 else None),
                    "bell_fidelity": (3.0 * fidelity + 1.0) / 4.0})
     return result
 
 
 def _run_alice(rpc, spec, key_codes, num_pairs, fidelity, loss_probability,
-               mode, sample_fraction, seed, do_reconcile, fk_eps=None):
-    svc = QuantumStateService(seed=seed)
+               mode, sample_fraction, seed, do_reconcile, fk_eps=None,
+               memory_t2: float | None = None):
+    svc = QuantumStateService(seed=seed, memory_t2=memory_t2)
     a_rng = np.random.default_rng(seed + 101)
+    t_create = _modeled_time_s(rpc)
     pairs = svc.create_pairs(num_pairs, fidelity=fidelity,
-                             loss_probability=loss_probability)
+                             loss_probability=loss_probability,
+                             current_time=t_create)
     a_ids, b_ids, surviving = pairs["a_ids"], pairs["b_ids"], pairs["surviving"]
+    b_to_idx = {int(q): i for i, q in enumerate(b_ids)}
+    pair_waits = [0.0] * num_pairs
 
     a_codes = a_rng.choice(np.array(spec["alice"]), size=num_pairs)
-    a_bits = [svc.measure(a_ids[i], _ANGLE[int(a_codes[i])]) for i in range(num_pairs)]
+    t_alice_meas = _modeled_time_s(rpc)
+    a_bits = []
+    for i in range(num_pairs):
+        wait_s = svc.modeled_wait(int(a_ids[i]), t_alice_meas)
+        if wait_s is not None:
+            pair_waits[i] += wait_s
+        a_bits.append(svc.measure(a_ids[i], _ANGLE[int(a_codes[i])],
+                                  current_time=t_alice_meas))
 
     # announce bases + which pairs to measure (public info)
     rpc.send("PLAN", {"surviving": [bool(s) for s in surviving],
@@ -136,8 +158,16 @@ def _run_alice(rpc, spec, key_codes, num_pairs, fidelity, loss_probability,
 
     # answer Bob's measurement RPC against the shared register
     req = rpc.recv("MEASURE_REQ")
-    outcomes = [svc.measure(bid, _ANGLE[code]) for bid, code in req["reqs"]]
-    rpc.send("MEASURE_RESP", {"outcomes": outcomes})
+    t_bob_meas = req.get("current_time")
+    outcomes = []
+    for bid, code in req["reqs"]:
+        idx = b_to_idx[int(bid)]
+        wait_s = svc.modeled_wait(int(bid), t_bob_meas)
+        if wait_s is not None:
+            pair_waits[idx] += wait_s
+        outcomes.append(svc.measure(int(bid), _ANGLE[int(code)],
+                                    current_time=t_bob_meas))
+    rpc.send("MEASURE_RESP", {"outcomes": outcomes}, timed=False)
 
     rec = rpc.recv("RECONCILE")
     b_codes = rec["b_codes"]                      # len num_pairs, -1 where not measured
@@ -163,11 +193,26 @@ def _run_alice(rpc, spec, key_codes, num_pairs, fidelity, loss_probability,
     alice_key = bits_to_int([a_bits[i] for i in key_only])
     secure_fraction = BB84Protocol.secure_key_fraction(qest.qber)
 
+    detected_waits = [pair_waits[i] for i in range(num_pairs) if surviving[i]]
+    mean_wait = float(np.mean(detected_waits)) if detected_waits else 0.0
+    max_wait = float(max(detected_waits)) if detected_waits else 0.0
+    if svc.memory_enabled and detected_waits:
+        w_eff = float(np.mean([fidelity * math.exp(-wait_s / svc.memory_t2)
+                               for wait_s in detected_waits]))
+    else:
+        w_eff = fidelity
+
     summary = {"qber": qest.qber, "qber_ci": list(qest.confidence_interval),
                "num_sampled": qest.num_sampled, "chsh_s": chsh_s,
                "chsh_pairs": chsh_n, "sifted_bits": len(key_pos),
                "key_bits": len(key_only), "secure_fraction": secure_fraction,
-               "final_key_bits": int(len(key_only) * secure_fraction)}
+               "final_key_bits": int(len(key_only) * secure_fraction),
+               "mean_modeled_wait_s": mean_wait,
+               "max_modeled_wait_s": max_wait,
+               "werner_w_eff": w_eff,
+               "qber_pred_eff": (1.0 - w_eff) / 2.0,
+               "chsh_pred_eff": (2.0 * math.sqrt(2.0) * w_eff
+                                  if mode == "e91" else None)}
     rpc.send("SUMMARY", summary)
 
     # Cascade reconciliation: Bob drives, Alice answers parity queries over her
@@ -218,7 +263,7 @@ def _run_bob(rpc, spec, key_codes, num_pairs, mode, sample_fraction, seed,
         if surviving[i]:
             b_codes[i] = int(b_rng.choice(np.array(spec["bob"])))
             reqs.append((b_ids[i], b_codes[i]))
-    outcomes = qm.measure_batch(reqs)
+    outcomes = qm.measure_batch(reqs, current_time=_modeled_time_s(rpc))
     b_bits = [None] * num_pairs
     k = 0
     for i in range(num_pairs):

@@ -574,6 +574,9 @@ def main(argv=None) -> int:
                     help="fiber attenuation in dB/km")
     ap.add_argument("--fidelity", type=float, default=1.0,
                     help="polarization fidelity F; detector polarization_error = 1-F")
+    ap.add_argument("--memory-t2", type=float, default=0.0,
+                    help="entanglement protocols: memory coherence time in seconds "
+                         "(modeled time). 0 disables memory decoherence.")
     ap.add_argument("--efficiency", type=float, default=1.0)
     ap.add_argument("--dark-count-rate", type=float, default=0.0)
     ap.add_argument("--sample-fraction", type=float, default=0.1)
@@ -649,6 +652,7 @@ def main(argv=None) -> int:
             repeater_hosts=(args.repeater_hosts.split(",")
                             if args.repeater_hosts else None),
             channel_delay=channel_delay,
+            memory_t2=(args.memory_t2 if args.memory_t2 > 0.0 else None),
             # the chain never free-runs, so the global timeline needs only the
             # shared logical clock here -- no coordinator process
             logical_clock=bool(args.time_authority))
@@ -689,7 +693,8 @@ def main(argv=None) -> int:
             classical_transport=args.classical_transport,
             classical_iface=args.classical_iface,
             src_mac=args.src_mac, dst_mac=args.dst_mac,
-            logical_clock=bool(args.time_authority))
+            logical_clock=bool(args.time_authority),
+            memory_t2=(args.memory_t2 if args.memory_t2 > 0.0 else None))
         print(json.dumps(result))
         return 0
 

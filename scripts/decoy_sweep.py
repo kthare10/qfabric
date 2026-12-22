@@ -26,55 +26,142 @@ import argparse
 import json
 import statistics
 from pathlib import Path
-
-from qne.decoy import DEFAULT_INTENSITIES, run_decoy_experiment
+import sys
 
 ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from qne.decoy import (
+    DEFAULT_INTENSITIES,
+    analytic_gain,
+    channel_efficiency,
+    run_decoy_experiment,
+)
+from qne.eve import pns_gain_feasibility_distance, pns_gain_feasibility_eta
+
 RESULTS = ROOT / "results"
 
 ETA_AXIS = [0.01, 0.05, 0.1, 0.2, 0.5]
 NOISE_AXIS = [0.0, 0.01, 0.03, 0.05, 0.07, 0.10, 0.15]
 FIXED_NOISE = 0.02          # when sweeping eta
 FIXED_ETA = 0.2             # when sweeping noise
+DIST_AXIS_KM = [25.0, 50.0, 75.0, 100.0]
 
 
-def _aggregate(eta, noise, reps, num_pulses, base_seed):
-    runs = [run_decoy_experiment(eta, noise, num_pulses=num_pulses, seed=base_seed + r)
+def _aggregate(eta, noise, reps, num_pulses, base_seed, eve, intensities):
+    runs = [run_decoy_experiment(
+        eta,
+        noise,
+        intensities=intensities,
+        num_pulses=num_pulses,
+        seed=base_seed + r,
+        eve=eve,
+    )
             for r in range(reps)]
+
     def mean_std(attr):
         vals = [getattr(x, attr) for x in runs]
         return statistics.mean(vals), (statistics.stdev(vals) if len(vals) > 1 else 0.0)
+
     skr_m, skr_s = mean_std("secure_key_rate")
     y1_m, _ = mean_std("Y1_lower")
     e1_m, _ = mean_std("e1_upper")
+    naive_m, _ = mean_std("naive_key_rate")
+    known_m, _ = mean_std("eve_known_fraction")
+
     return {
         "eta": eta, "noise": noise, "reps": reps,
+        "eve": eve,
         "secure_key_rate": skr_m, "secure_key_rate_std": skr_s,
+        "naive_key_rate": naive_m,
+        "eve_known_fraction": known_m,
         "Y1_lower": y1_m, "e1_upper": e1_m,
         "gain_signal": statistics.mean(x.gains["signal"] for x in runs),
+        "gain_decoy": statistics.mean(x.gains["decoy"] for x in runs),
+        "gain_vacuum": statistics.mean(x.gains["vacuum"] for x in runs),
         "qber_signal": statistics.mean(x.qbers["signal"] for x in runs),
+        "qber_decoy": statistics.mean(x.qbers["decoy"] for x in runs),
+        "qber_vacuum": statistics.mean(x.qbers["vacuum"] for x in runs),
+        "honest_gain_signal": analytic_gain(intensities["signal"], eta),
+        "honest_gain_decoy": analytic_gain(intensities["decoy"], eta),
+        "honest_gain_vacuum": analytic_gain(intensities["vacuum"], eta),
+        "eve_stats": runs[0].extra.get("eve_stats", {}),
     }
 
 
-def run_sweep(reps=10, num_pulses=20000, quick=False):
+def run_sweep(reps=10, num_pulses=20000, quick=False, eve="none",
+              intensities=None, distance_km=None,
+              alpha_db_per_km=0.2, detector_efficiency=1.0):
+    intensities = dict(intensities or DEFAULT_INTENSITIES)
     if quick:
         eta_axis, noise_axis, reps, num_pulses = [0.1, 0.5], [0.0, 0.05], 3, 4000
     else:
         eta_axis, noise_axis = ETA_AXIS, NOISE_AXIS
+
     rows = []
+    if distance_km:
+        for distance in distance_km:
+            eta = channel_efficiency(distance, alpha_db_per_km, detector_efficiency)
+            row = _aggregate(eta, FIXED_NOISE, reps, num_pulses,
+                             base_seed=300 + int(distance * 10),
+                             eve=eve, intensities=intensities)
+            row.update({
+                "sweep": "distance",
+                "x": distance,
+                "distance_km": distance,
+                "alpha_db_per_km": alpha_db_per_km,
+                "detector_efficiency": detector_efficiency,
+            })
+            rows.append(row)
+            print(
+                f"  L={distance:>5.1f} km eta={eta:.4f} SKR(decoy)={row['secure_key_rate']:.4e} "
+                f"SKR(naive)={row['naive_key_rate']:.4e} Y1={row['Y1_lower']:.4e} "
+                f"EveKnown={row['eve_known_fraction']:.3f}"
+            )
+        return {
+            "intensities": intensities,
+            "eve": eve,
+            "rows": rows,
+            "distance_mode": True,
+            "feasibility": {
+                "eta_threshold": pns_gain_feasibility_eta(intensities["signal"]),
+                "distance_km": pns_gain_feasibility_distance(
+                    intensities["signal"], alpha_db_per_km, detector_efficiency
+                ),
+            },
+        }
+
     for eta in eta_axis:
-        row = _aggregate(eta, FIXED_NOISE, reps, num_pulses, base_seed=100)
+        row = _aggregate(eta, FIXED_NOISE, reps, num_pulses,
+                         base_seed=100, eve=eve, intensities=intensities)
         row["sweep"], row["x"] = "efficiency", eta
         rows.append(row)
-        print(f"  eta={eta:<5} noise={FIXED_NOISE}: SKR={row['secure_key_rate']:.4e} "
-              f"Y1={row['Y1_lower']:.4f} e1={row['e1_upper']:.4f}")
+        print(
+            f"  eta={eta:<5} noise={FIXED_NOISE}: SKR(decoy)={row['secure_key_rate']:.4e} "
+            f"SKR(naive)={row['naive_key_rate']:.4e} Y1={row['Y1_lower']:.4f} e1={row['e1_upper']:.4f}"
+        )
     for noise in noise_axis:
-        row = _aggregate(FIXED_ETA, noise, reps, num_pulses, base_seed=200)
+        row = _aggregate(FIXED_ETA, noise, reps, num_pulses,
+                         base_seed=200, eve=eve, intensities=intensities)
         row["sweep"], row["x"] = "noise", noise
         rows.append(row)
-        print(f"  eta={FIXED_ETA} noise={noise:<5}: SKR={row['secure_key_rate']:.4e} "
-              f"qber={row['qber_signal']:.4f}")
-    return {"intensities": DEFAULT_INTENSITIES, "rows": rows}
+        print(
+            f"  eta={FIXED_ETA} noise={noise:<5}: SKR(decoy)={row['secure_key_rate']:.4e} "
+            f"SKR(naive)={row['naive_key_rate']:.4e} qber={row['qber_signal']:.4f}"
+        )
+    return {
+        "intensities": intensities,
+        "eve": eve,
+        "rows": rows,
+        "distance_mode": False,
+        "feasibility": {
+            "eta_threshold": pns_gain_feasibility_eta(intensities["signal"]),
+            "distance_km": pns_gain_feasibility_distance(
+                intensities["signal"], alpha_db_per_km, detector_efficiency
+            ),
+        },
+    }
 
 
 def make_figure(data, out):
@@ -104,16 +191,44 @@ def main():
     ap.add_argument("--reps", type=int, default=10)
     ap.add_argument("--num-pulses", type=int, default=20000)
     ap.add_argument("--quick", action="store_true")
+    ap.add_argument("--eve", choices=["none", "pns"], default="none")
+    ap.add_argument("--distance-sweep", action="store_true",
+                    help="sweep distance (25,50,75,100 km) at fixed noise")
+    ap.add_argument("--distances-km", default=",".join(str(x) for x in DIST_AXIS_KM),
+                    help="comma-separated distance list, used with --distance-sweep")
+    ap.add_argument("--alpha-db-per-km", type=float, default=0.2)
+    ap.add_argument("--detector-efficiency", type=float, default=1.0)
+    ap.add_argument("--mu-signal", type=float, default=DEFAULT_INTENSITIES["signal"])
+    ap.add_argument("--mu-decoy", type=float, default=DEFAULT_INTENSITIES["decoy"])
+    ap.add_argument("--mu-vacuum", type=float, default=DEFAULT_INTENSITIES["vacuum"])
     ap.add_argument("--plot", action="store_true", help="also save a figure")
     ap.add_argument("--out", default=str(RESULTS / "decoy_scenarios.json"))
     args = ap.parse_args()
 
+    intensities = {
+        "signal": float(args.mu_signal),
+        "decoy": float(args.mu_decoy),
+        "vacuum": float(args.mu_vacuum),
+    }
+    distances = None
+    if args.distance_sweep:
+        distances = [float(x) for x in args.distances_km.split(",") if x.strip()]
+
     print("=== Decoy-state BB84 sweep ===")
-    data = run_sweep(reps=args.reps, num_pulses=args.num_pulses, quick=args.quick)
+    data = run_sweep(
+        reps=args.reps,
+        num_pulses=args.num_pulses,
+        quick=args.quick,
+        eve=args.eve,
+        intensities=intensities,
+        distance_km=distances,
+        alpha_db_per_km=args.alpha_db_per_km,
+        detector_efficiency=args.detector_efficiency,
+    )
     RESULTS.mkdir(exist_ok=True)
     Path(args.out).write_text(json.dumps(data, indent=2))
     print(f"results -> {args.out}")
-    if args.plot:
+    if args.plot and not args.distance_sweep:
         make_figure(data, ROOT / "paper" / "figures" / "decoy_sweep.png")
 
 
