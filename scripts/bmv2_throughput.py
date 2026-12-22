@@ -270,6 +270,9 @@ def _parse_rates(text: str) -> list[float | None]:
 
 def _parse_counter(output: str, name: str, index: int = 0) -> int:
     patterns = (
+        # simple_switch_CLI for a packets_and_bytes counter:
+        #   "photon_tx_counter[0]= (204707940 bytes, 3411799 packets)"
+        rf"\b{re.escape(name)}\s*\[\s*{index}\s*\]\s*=\s*\(\s*\d+\s*bytes\s*,\s*(\d+)\s*packets",
         rf"\b{re.escape(name)}\s*\[\s*{index}\s*\]\s*=\s*(\d+)",
         rf"\b{re.escape(name)}\s+{index}\s*[:=]\s*(\d+)",
     )

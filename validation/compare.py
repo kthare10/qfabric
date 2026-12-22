@@ -151,12 +151,21 @@ def run_backend_on_node(node, venv_python: str, module: str, platform: str,
     python_q = shlex.quote(venv_python)
     missing = "___QFABRIC_BACKEND_MISSING___"
     rc_marker = "___QFABRIC_RC___"
-    adapter = (f"PYTHONPATH=. {python_q} -m {shlex.quote(module)} "
+    adapter = (f"env PYTHONPATH=. {python_q} -m {shlex.quote(module)} "
                f"{shlex.quote(scenario_file)} --json -")
     # Two independent bounds are intentional: GNU timeout kills the simulator on
     # the node, while node.execute(timeout=...) bounds the FABRIC SSH execution.
+    # fablib runs execute(timeout=...) as `sudo timeout ... <cmd>`, so `~` would
+    # expand to /root. Resolve a ~-relative dir against the LOGIN user's home.
+    if remote_dir == "~" or remote_dir.startswith("~/"):
+        rest = remote_dir[2:]
+        home = 'H=$(getent passwd "${SUDO_USER:-$(id -un)}" | cut -d: -f6)'
+        cd_target = f'"$H/{rest}"' if rest else '"$H"'
+        cd_cmd = f"{home} && cd {cd_target}"
+    else:
+        cd_cmd = f"cd {shlex.quote(remote_dir)}"
     script = (
-        f"cd {remote_dir} && if [ ! -x {python_q} ]; then "
+        f"{cd_cmd} && if [ ! -x {python_q} ]; then "
         f"printf '%s\\n' '{missing}{venv_python}'; else "
         f"timeout --kill-after=10s {remote_seconds}s {adapter}; "
         f"rc=$?; printf '\\n%s%s\\n' '{rc_marker}' \"$rc\"; fi"
