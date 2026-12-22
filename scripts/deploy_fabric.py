@@ -67,7 +67,8 @@ def get_fablib():
     return fablib
 
 
-def create_slice(fablib, slice_name: str, site_alice: str, site_bob: str, site_switch: str):
+def create_slice(fablib, slice_name: str, site_alice: str, site_bob: str, site_switch: str,
+                 num_station_vms: int = 0, site_stations: str | None = None):
     """Provision a 3-node FABRIC slice with L2 networks.
 
     Default topology is SINGLE-SITE (all three nodes on one site): a photon
@@ -77,6 +78,11 @@ def create_slice(fablib, slice_name: str, site_alice: str, site_bob: str, site_s
     both derive from the same distance_km knob. Pass a different site for Bob
     only for classical-plane stress experiments (explicitly not a realistic
     quantum-channel topology; 2026-07-15 review).
+
+    ``num_station_vms`` > 0 adds repeater-station VMs ``station1..K`` on their own
+    L2 segment (``net_switch_stations``) to a third switch NIC, so each station of
+    a K-station chain is its own host and every herald crosses a real link (see
+    setup_station_vms / run_sequence_repeater(station_vms=True)).
     """
     print(f"\n=== Creating slice '{slice_name}' ===")
     print(f"  Alice:  {site_alice}")
@@ -125,6 +131,21 @@ def create_slice(fablib, slice_name: str, site_alice: str, site_bob: str, site_s
         interfaces=[sw_nic_b, bob_nic],
     )
 
+    if num_station_vms > 0:
+        sw_nic_s = switch.add_component(
+            model="NIC_Basic", name="sw_nic_stations"
+        ).get_interfaces()[0]
+        station_ifaces = [sw_nic_s]
+        for i in range(1, num_station_vms + 1):
+            st = slice_obj.add_node(
+                name=f"station{i}", site=site_stations or site_switch,
+                image="default_ubuntu_22", cores=2, ram=8, disk=20,
+            )
+            station_ifaces.append(st.add_component(
+                model="NIC_Basic", name=f"station{i}_nic").get_interfaces()[0])
+        slice_obj.add_l2network(name="net_switch_stations", interfaces=station_ifaces)
+        print(f"  Stations: {num_station_vms} VM(s) on net_switch_stations")
+
     print("Submitting slice...")
     slice_obj.submit()
     print("Waiting for slice to be ready...")
@@ -152,12 +173,12 @@ def upload_project(slice_obj):
         ["tar", "czf", tgz, "-C", str(PROJECT_DIR.parent),
          "--exclude=.venv", "--exclude=venv", "--exclude=.venv-*", "--exclude=.git",
          "--exclude=__pycache__", "--exclude=.pytest_cache", "--exclude=*.egg-info",
-         "--exclude=dist", "--exclude=.ipynb_checkpoints", "--exclude=*.pyc",
+         "--exclude=dist", "--exclude=.ipynb_checkpoints", "--exclude=*.pyc", "--exclude=wheels",
          PROJECT_DIR.name],
         check=True,
     )
-    for node_name in ["alice", "bob", "switch"]:
-        node = slice_obj.get_node(node_name)
+    for node in slice_obj.get_nodes():
+        node_name = node.get_name()
         print(f"  Uploading to {node_name}...")
         node.upload_file(tgz, "qfabric.tgz")
         # Extract OVER the existing dir (no rm): this updates the code while
@@ -175,7 +196,8 @@ def upload_project(slice_obj):
 
 # Imported lazily inside need_imports to avoid pulling matplotlib at module load
 # when only provisioning/running BB84 (not cross-validating).
-def setup_sim_envs(slice_obj, netsquid_user=None, netsquid_pass=None):
+def setup_sim_envs(slice_obj, netsquid_user=None, netsquid_pass=None,
+                   netsquid_wheels_dir=None):
     """Build the simulator environments ON the FABRIC nodes (idempotent).
 
     Per the chosen layout:
@@ -185,6 +207,13 @@ def setup_sim_envs(slice_obj, netsquid_user=None, netsquid_pass=None):
 
     netsquid_{user,pass} are your netsquid.org credentials (or set them in the
     NETSQUID_USER / NETSQUID_PASS environment of the caller).
+
+    ``netsquid_wheels_dir``: a local folder holding the ``netsquid`` and
+    ``pydynaa`` Linux wheels (``pip download ... --no-deps`` on a machine that can
+    reach pypi.netsquid.org). They are uploaded to bob and installed with
+    ``--find-links``; dependencies come from public PyPI. Use this when bob's
+    IPv6-only management network cannot reach the IPv4-only NetSquid index
+    (``[Errno 101] Network is unreachable``). No credentials are needed on the node.
     """
     netsquid_user = netsquid_user or os.environ.get("NETSQUID_USER")
     netsquid_pass = netsquid_pass or os.environ.get("NETSQUID_PASS")
@@ -219,7 +248,16 @@ def setup_sim_envs(slice_obj, netsquid_user=None, netsquid_pass=None):
 
     print("  [bob] NetSquid (.venv-nsq)...")
     creds = ""
-    if netsquid_user in (None, "", "...") or netsquid_pass in (None, "", "..."):
+    if netsquid_wheels_dir:
+        wheels = sorted(Path(netsquid_wheels_dir).expanduser().glob("*.whl"))
+        if not any(w.name.lower().startswith("netsquid") for w in wheels):
+            raise FileNotFoundError(f"no netsquid wheel in {netsquid_wheels_dir}")
+        bob.execute("rm -rf ~/nsq_wheels && mkdir -p ~/nsq_wheels", quiet=True)
+        for w in wheels:
+            print(f"    uploading {w.name}")
+            bob.upload_file(str(w), f"nsq_wheels/{w.name}")
+        creds = "--find-links ~/nsq_wheels"
+    elif netsquid_user in (None, "", "...") or netsquid_pass in (None, "", "..."):
         print("    WARNING: NETSQUID_USER/NETSQUID_PASS not set (or left as the "
               "'...' placeholder) — NetSquid will not install. Set real "
               "credentials in the environment and re-run.")
@@ -247,6 +285,8 @@ def setup_sim_envs(slice_obj, netsquid_user=None, netsquid_pass=None):
 
 def run_cross_validation_on_fabric(
     slice_obj, scenario_path="validation/scenarios/fabric_1km.yml", results_dir=None,
+    reference_backends=("qfabric_sim", "sequence", "netsquid"),
+    reference_max_distance_km=100.0, distance_km=None, timeout=900.0,
 ):
     """Run the cross-validation entirely on FABRIC nodes and return the results.
 
@@ -255,6 +295,7 @@ def run_cross_validation_on_fabric(
     """
     from pathlib import Path as _Path
     from validation.compare import run_backend_on_node, load_fabric_result
+    from validation.scenario import ValidationResult
 
     results_dir = _Path(results_dir) if results_dir else (PROJECT_DIR / "results")
     alice = slice_obj.get_node("alice")
@@ -276,28 +317,46 @@ def run_cross_validation_on_fabric(
     else:
         print("  (no FABRIC measurement found — run run_bb84 first to include it)")
 
-    print("  QFabric-sim on switch...")
-    results.append(run_backend_on_node(switch, ".venv-qsim/bin/python",
-                                       "validation.run_qfabric", "qfabric_sim"))
-    print("  SeQUeNCe on alice...")
-    results.append(run_backend_on_node(alice, ".venv-seq/bin/python",
-                                       "validation.run_sequence", "sequence"))
-    print("  NetSquid on bob...")
-    results.append(run_backend_on_node(bob, ".venv-nsq/bin/python",
-                                       "validation.run_netsquid", "netsquid"))
+    specs = {
+        "qfabric_sim": (switch, ".venv-qsim/bin/python", "validation.run_qfabric"),
+        "sequence": (alice, ".venv-seq/bin/python", "validation.run_sequence"),
+        "netsquid": (bob, ".venv-nsq/bin/python", "validation.run_netsquid"),
+    }
+    for platform in reference_backends:
+        if platform not in specs:
+            raise ValueError(f"unknown reference backend: {platform}")
+        if (reference_max_distance_km is not None and distance_km is not None
+                and distance_km > reference_max_distance_km):
+            print(f"  {platform}: SKIPPED beyond {reference_max_distance_km:g} km cap")
+            results.append(ValidationResult(
+                platform=platform, scenario_name=qf.scenario_name if qf else "fabric",
+                status="SKIPPED",
+                extra={"reason": f"distance {distance_km:g} km exceeds reference cap "
+                                 f"{reference_max_distance_km:g} km"},
+            ))
+            continue
+        node, python, module = specs[platform]
+        print(f"  {platform} on {node.get_name() if hasattr(node, 'get_name') else 'node'}...")
+        results.append(run_backend_on_node(
+            node, python, module, platform, timeout=timeout,
+        ))
     return results
 
 
 def run_all_scenarios_on_fabric(slice_obj, scenarios_dir="validation/scenarios",
-                                cross_validate=True, send_rate_hz=10000.0):
+                                cross_validate=True, send_rate_hz=10000.0, reps=5,
+                                force=False, scenario_groups=None,
+                                reference_backends=("qfabric_sim", "sequence", "netsquid"),
+                                reference_max_distance_km=100.0,
+                                backend_timeout=900.0):
     """Run EVERY scenario in `scenarios_dir` end-to-end on the slice.
 
     Sweep files (those whose name contains 'sweep') are expanded into their
-    individual points. The switch is configured once with the first point's loss
-    threshold. Each point updates the threshold in place with set_channel_loss,
-    runs BB84, and (optionally) the 4-way cross-validation. Results accumulate in
-    results/all_scenarios.json (rewritten after each point, so partial progress
-    survives an interruption). Returns the list of per-point result rows.
+    individual points and repeated `reps` times (default 5). The switch is
+    configured once with the first pending point's loss threshold. Each rep
+    updates the threshold in place, runs BB84, and optionally cross-validates.
+    Results merge into results/all_scenarios.json by point/rep key after every
+    rep; existing keys resume unless `force=True`.
 
     Prerequisites (run once in notebooks 01/03): the slice is up with data-plane
     IPs assigned (setup_dataplane_ips) and the simulator envs built (setup_sim_envs).
@@ -306,7 +365,8 @@ def run_all_scenarios_on_fabric(slice_obj, scenarios_dir="validation/scenarios",
     import json as _json
     import yaml
     from pathlib import Path as _Path
-    from validation.scenario import ValidationScenario
+    from dataclasses import replace
+    from validation.scenario import ValidationResult, ValidationScenario
     from validation.compare import load_fabric_result
 
     results_dir = PROJECT_DIR / "results"
@@ -316,20 +376,47 @@ def run_all_scenarios_on_fabric(slice_obj, scenarios_dir="validation/scenarios",
     results_dir.mkdir(parents=True, exist_ok=True)
     tmp_dir.mkdir(parents=True, exist_ok=True)
     sdir = PROJECT_DIR / scenarios_dir
+    selected_groups = set(scenario_groups) if scenario_groups is not None else None
 
     # Discover every scenario file; expand sweeps into points.
     points = []  # (ValidationScenario, group_name)
     for f in sorted(glob.glob(str(sdir / "*.yml"))):
         group = _Path(f).stem
+        if selected_groups is not None and group not in selected_groups:
+            continue
         if "sweep" in group:
             points += [(s, group) for s in ValidationScenario.load_sweep(f)]
         else:
             points.append((ValidationScenario.from_yaml(f), group))
-    print(f"Discovered scenarios in {scenarios_dir} -> {len(points)} runs")
-
+    result_path = results_dir / "all_scenarios.json"
     rows = []
-    if points:
-        first_point = points[0][0]
+    if result_path.exists():
+        try:
+            rows = _json.loads(result_path.read_text())
+        except (_json.JSONDecodeError, OSError):
+            rows = []
+
+    def result_key(row):
+        return row.get("key") or f"{row['group']}:{row['scenario']}:rep={row.get('rep', 0)}"
+
+    rows_by_key = {result_key(row): row for row in rows}
+    # Pre-rep legacy rows are retained until their rep=0 replacement completes,
+    # but never count as resumable work from the new fixed-budget campaign.
+    completed_keys = {row["key"] for row in rows if row.get("key")}
+    runs = []
+    for vs, group in points:
+        for rep in range(reps):
+            key = f"{group}:{vs.name}:rep={rep}"
+            if not force and key in completed_keys:
+                print(f"  resume: {key} already present")
+                continue
+            runs.append((replace(vs, seed=vs.seed + rep), group, rep, key))
+
+    print(f"Discovered scenarios in {scenarios_dir} -> {len(points)} points x {reps} reps; "
+          f"{len(runs)} runs pending")
+
+    if runs:
+        first_point = runs[0][0]
         first_config = ScenarioConfig(channel=ChannelConfig(
             distance_km=first_point.distance_km,
             attenuation_db_per_km=first_point.attenuation_db_per_km,
@@ -337,8 +424,8 @@ def run_all_scenarios_on_fabric(slice_obj, scenarios_dir="validation/scenarios",
         amac, bmac, sw_a, sw_b, _, _ = configure_switch(
             slice_obj, first_config.loss_threshold_u32,
         )
-    for i, (vs, group) in enumerate(points, 1):
-        print(f"\n##### [{i}/{len(points)}] {group} : {vs.name} "
+    for i, (vs, group, rep, key) in enumerate(runs, 1):
+        print(f"\n##### [{i}/{len(runs)}] {group} : {vs.name} rep={rep} "
               f"(dist={vs.distance_km} km, atten={vs.attenuation_db_per_km} dB/km, "
               f"F={vs.polarization_fidelity}) #####")
 
@@ -349,8 +436,10 @@ def run_all_scenarios_on_fabric(slice_obj, scenarios_dir="validation/scenarios",
                         "attenuation_db_per_km": vs.attenuation_db_per_km,
                         "polarization_fidelity": vs.polarization_fidelity},
             "detector": {"efficiency": vs.detector_efficiency,
-                         "dark_count_rate": vs.dark_count_rate_hz},
+                         "dark_count_rate": vs.dark_count_rate_hz,
+                         "detection_window": vs.detection_window_seconds},
             "protocol": {"num_photons": vs.num_photons,
+                         "mean_photon_num": vs.mean_photon_num,
                          "sample_fraction": vs.sample_fraction,
                          "send_rate_hz": send_rate_hz},
             "seed": vs.seed,
@@ -370,7 +459,11 @@ def run_all_scenarios_on_fabric(slice_obj, scenarios_dir="validation/scenarios",
             set_channel_loss(slice_obj, config.loss_threshold_u32)
             run_bb84(slice_obj, rel, amac, bmac, sw_alice_mac=sw_a, bob_data_ip="10.10.1.2")
             if cross_validate:
-                backends = run_cross_validation_on_fabric(slice_obj, rel)
+                backends = run_cross_validation_on_fabric(
+                    slice_obj, rel, reference_backends=reference_backends,
+                    reference_max_distance_km=reference_max_distance_km,
+                    distance_km=vs.distance_km, timeout=backend_timeout,
+                )
             else:
                 m = load_fabric_result(results_dir / "fabric_bob_results.json")
                 backends = [m] if m else []
@@ -388,19 +481,24 @@ def run_all_scenarios_on_fabric(slice_obj, scenarios_dir="validation/scenarios",
                     b.extra["error"] = (f"no fresh measurement for '{vs.name}' "
                                         f"(got '{b.scenario_name}', sifted={b.sifted_bits})")
 
-        rows.append({
+        row = {
+            "key": key,
             "group": group,
             "scenario": vs.name,
+            "rep": rep,
             "distance_km": vs.distance_km,
             "attenuation_db_per_km": vs.attenuation_db_per_km,
             "polarization_fidelity": vs.polarization_fidelity,
             "backends": [b.to_payload() for b in backends if b],
             **error_details,
-        })
-        # Rewrite after every point so an interrupted sweep keeps what it has.
-        (results_dir / "all_scenarios.json").write_text(_json.dumps(rows, indent=2))
+        }
+        rows_by_key[key] = row
+        # Merge and rewrite after every rep so an interrupted sweep keeps all
+        # completed work and a rerun can resume by the stable point/rep key.
+        rows = list(rows_by_key.values())
+        result_path.write_text(_json.dumps(rows, indent=2))
 
-    print(f"\nSaved all-scenario results -> {results_dir / 'all_scenarios.json'} "
+    print(f"\nSaved all-scenario results -> {result_path} "
           f"({len(rows)} points)")
     return rows
 
@@ -1367,6 +1465,92 @@ def setup_repeater_bridge(slice_obj, station_ip="10.10.1.3"):
     return station_ip
 
 
+def station_vm_ip(i: int) -> str:
+    """Data-plane address of station VM ``station{i}`` (10.10.1.11, .12, ...)."""
+    return f"10.10.1.{10 + i}"
+
+
+def setup_station_vms(slice_obj, num_station_vms: int):
+    """Join the station VMs' segment to the switch bridge and address them.
+
+    Run AFTER setup_repeater_bridge (br-qne exists, BMv2 stopped). Uses the same
+    static-neighbour scheme as the bridge: every host addresses the switch-port
+    MAC on its own segment and the switch routes by IP, so no host depends on
+    FABRIC/OVS learning a MAC from another segment.
+
+      * switch: enslave the station-side NIC into br-qne; neighbours for each
+        station IP -> that station's NIC MAC.
+      * station i: 10.10.1.(10+i)/24; alice/bob (and the other stations) are
+        reached via the switch's station-side port MAC.
+      * alice / bob: each station IP via their own switch-port MAC.
+
+    Raises RuntimeError unless every station reaches alice and bob (ICMP) and
+    alice reaches every station, so the chain never launches into a hang.
+    Returns the list of station IPs, in station order.
+    """
+    print(f"\n=== Setting up {num_station_vms} repeater-station VM(s) ===")
+    alice = slice_obj.get_node("alice")
+    bob = slice_obj.get_node("bob")
+    switch = slice_obj.get_node("switch")
+    sw_s = switch.get_interface(network_name="net_switch_stations")
+    if_s, sw_s_mac = sw_s.get_device_name(), sw_s.get_mac().lower()
+    sw_a_mac = switch.get_interface(network_name="net_alice_switch").get_mac().lower()
+    sw_b_mac = switch.get_interface(network_name="net_switch_bob").get_mac().lower()
+    alice_iface = alice.get_interface(network_name="net_alice_switch").get_device_name()
+    bob_iface = bob.get_interface(network_name="net_switch_bob").get_device_name()
+
+    switch.execute(
+        f"sudo ip addr flush dev {if_s}; sudo ip link set {if_s} master br-qne; "
+        f"sudo ip link set {if_s} up; "
+        f"sudo sysctl -qw net.ipv4.conf.{if_s}.send_redirects=0 2>/dev/null; true",
+        quiet=True,
+    )
+    stations = []
+    for i in range(1, num_station_vms + 1):
+        st = slice_obj.get_node(f"station{i}")
+        st_if = st.get_interface(network_name="net_switch_stations")
+        stations.append((i, st, st_if.get_device_name(), st_if.get_mac().lower(),
+                         station_vm_ip(i)))
+    ips = [ip for *_, ip in stations]
+    for i, st, dev, mac, ip in stations:
+        switch.execute(f"sudo ip neigh replace {ip} lladdr {mac} nud permanent dev br-qne",
+                       quiet=True)
+        peers = ["10.10.1.1", "10.10.1.2"] + [p for p in ips if p != ip]
+        neigh = "; ".join(f"sudo ip neigh replace {p} lladdr {sw_s_mac} nud permanent dev {dev}"
+                          for p in peers)
+        st.execute(
+            f"sudo ip addr flush dev {dev}; sudo ip addr add {ip}/24 dev {dev}; "
+            f"sudo ip link set {dev} up; {neigh}; "
+            "sudo sysctl -qw net.ipv4.conf.all.accept_redirects=0; "
+            f"sudo sysctl -qw net.ipv4.conf.{dev}.accept_redirects=0 2>/dev/null; "
+            "sudo ip route flush cache",
+            quiet=True,
+        )
+        alice.execute(f"sudo ip neigh replace {ip} lladdr {sw_a_mac} nud permanent "
+                      f"dev {alice_iface}", quiet=True)
+        bob.execute(f"sudo ip neigh replace {ip} lladdr {sw_b_mac} nud permanent "
+                    f"dev {bob_iface}", quiet=True)
+        print(f"  station{i}: {ip} on {dev} (MAC {mac})")
+
+    bad = []
+    checks = [(f"station{i}", st, t) for i, st, *_ in stations
+              for t in ("10.10.1.1", "10.10.1.2")]
+    checks += [("alice", alice, ip) for ip in ips]
+    for who, node, target in checks:
+        out, _ = node.execute(f"ping -c 3 -W 2 {target}", quiet=True)
+        good = "0 received" not in out and "100% packet loss" not in out
+        print(f"    {who} -> {target}: {'ok' if good else 'FAILED'}")
+        if not good:
+            bad.append(f"{who}->{target}")
+    if bad:
+        raise RuntimeError(
+            f"station VM connectivity failed for: {', '.join(bad)}. Inspect on the "
+            "switch: `ip -br link show master br-qne`, `ip neigh show dev br-qne`, "
+            "`sudo iptables -S DOCKER-USER`.")
+    print("  All station links reachable.")
+    return ips
+
+
 def run_sequence_bb84(slice_obj, *, num_pulses=20000, key_length=256,
                       fidelity=0.95, efficiency=0.8, dark_count_rate=10.0,
                       distance_km=1.0, attenuation=0.2, sample_fraction=0.2,
@@ -1378,7 +1562,7 @@ def run_sequence_bb84(slice_obj, *, num_pulses=20000, key_length=256,
                       dead_time=0.0, timing_jitter=0.0, pulse_period_ns=0.0,
                       decoy=False, mu_signal=0.6, mu_decoy=0.1, mu_vacuum=0.001,
                       decoy_probs="0.7,0.2,0.1", channel_delay="auto",
-                      classical_transport="tcp", epoch_ns=0, time_authority=True):
+                      classical_transport="tcp", epoch_ns=0, time_authority=True, seed=0):
     """Run distributed-SeQUeNCe BB84 across the slice (raw 0x7101 photons via P4).
 
     ``time_authority=True`` starts the central time authority
@@ -1483,6 +1667,7 @@ def run_sequence_bb84(slice_obj, *, num_pulses=20000, key_length=256,
               f"--channel-delay {channel_delay} "
               f"--epoch-ns {epoch_ns} "
               f"--port {port}")
+    common += f" --seed {seed}"  # vary per repetition: runs are otherwise deterministic
     if auth_key:
         common += f" --auth-key {auth_key}"
     if finite_key:
@@ -1647,7 +1832,7 @@ def run_sequence_e91(slice_obj, *, num_pairs=20000, fidelity=0.98,
                      bob_data_ip="10.10.1.2", venv=".venv-qne",
                      auth_key=None, finite_key=False,
                      classical_transport="tcp", channel_delay="auto",
-                     time_authority=True):
+                     time_authority=True, seed=0):
     """Run distributed E91/BBM92 entanglement-based QKD across the slice.
 
     Unlike BB84, entanglement has **no photon plane**: Alice hosts the shared
@@ -1715,6 +1900,7 @@ def run_sequence_e91(slice_obj, *, num_pairs=20000, fidelity=0.98,
               f"--sample-fraction {sample_fraction} "
               f"--channel-delay {channel_delay} "
               f"{'--reconcile' if reconcile else '--no-reconcile'} --port {port}")
+    common += f" --seed {seed}"  # vary per repetition: runs are otherwise deterministic
     if time_authority:
         # global timeline: E91 never free-runs (every action waits on a receive),
         # so the shared logical clock alone is the mechanism -- no coordinator
@@ -1927,7 +2113,8 @@ def run_sequence_repeater(slice_obj, *, num_pairs=20000, fidelity=0.95,
                           bob_data_ip="10.10.1.2", venv=".venv-qne",
                           auth_key=None, finite_key=False,
                           apply_correction=True, num_stations=1,
-                          channel_delay="auto", time_authority=True):
+                          channel_delay="auto", time_authority=True,
+                          station_vms=False, memory_t2=None, seed_base=0):
     """Run the entanglement-swapping repeater chain across the slice.
 
     The repeater STATION(s) run on the switch node, physically between the
@@ -1947,6 +2134,14 @@ def run_sequence_repeater(slice_obj, *, num_pairs=20000, fidelity=0.95,
     (replaces BMv2 with the station bridge), and
     setup_sequence_runtime(slice, nodes=("alice", "bob", "switch")).
 
+    ``station_vms=True`` runs station i on its own VM ``station{i}`` (created with
+    create_slice(num_station_vms=K) and wired by setup_station_vms) instead of
+    co-locating all stations on the switch node. ``memory_t2`` (seconds, modeled
+    time) enables memory decoherence; it needs the logical clock
+    (time_authority=True). ``seed_base`` offsets every node's seed: with the
+    logical clock the schedule is deterministic, so repetitions of one point must
+    use different ``seed_base`` values to draw independent samples.
+
     Returns (alice_result, bob_result, repeater_results) — the last is a list
     with one entry per station.
     """
@@ -1965,7 +2160,11 @@ def run_sequence_repeater(slice_obj, *, num_pairs=20000, fidelity=0.95,
     print(f"  pairs={num_pairs} F={fidelity} per-link dist={distance_km}km "
           f"atten={attenuation}dB/km sample_frac={sample_fraction}")
 
-    for node in (alice, bob, switch):
+    station_nodes = ([slice_obj.get_node(f"station{i}") for i in range(1, num_stations + 1)]
+                     if station_vms else [])
+    station_ips = ([station_vm_ip(i) for i in range(1, num_stations + 1)]
+                   if station_vms else [station_ip] * num_stations)
+    for node in (alice, bob, switch, *station_nodes):
         node.execute("sudo pkill -f '[q]ne_sequence.node_runner' 2>/dev/null; "
                      "sudo rm -f /tmp/rep_*.log; sleep 1", quiet=True)
 
@@ -1984,6 +2183,11 @@ def run_sequence_repeater(slice_obj, *, num_pairs=20000, fidelity=0.95,
         # per node (a station serves two links off it) is the whole mechanism
         common += " --time-authority logical:0"
 
+    if memory_t2:
+        if not time_authority:
+            raise ValueError("memory_t2 needs time_authority=True (decay is charged "
+                             "in modeled time)")
+        common += f" --memory-t2 {memory_t2}"
     if auth_key:
         common += f" --auth-key {auth_key}"
     if finite_key:
@@ -1994,31 +2198,38 @@ def run_sequence_repeater(slice_obj, *, num_pairs=20000, fidelity=0.95,
 
     print("  Starting Bob (listens for alice + stations)...")
     bob_thread = bob.execute_thread(
-        f"{runner} --role bob --name bob --host 0.0.0.0 --seed 2 "
+        f"{runner} --role bob --name bob --host 0.0.0.0 --seed {2 + 100 * seed_base} "
         f"{common} 2>&1 | tee /tmp/rep_bob.log")
     time.sleep(8)
 
-    print(f"  Starting {num_stations} repeater station(s) on the switch node...")
-    station_cmds = " & ".join(
-        f"{runner} --role repeater --name station{i} --station-index {i} "
-        f"--host 0.0.0.0 --seed {2 + i} --bob-host {bob_data_ip} "
-        f"{common} > /tmp/rep_station{i}.log 2>&1"
-        for i in range(1, num_stations + 1))
-    rep_thread = switch.execute_thread(f"{station_cmds} & wait")
+    def _station_cmd(i):
+        return (f"{runner} --role repeater --name station{i} --station-index {i} "
+                f"--host 0.0.0.0 --seed {2 + i + 100 * seed_base} --bob-host {bob_data_ip} "
+                f"{common} > /tmp/rep_station{i}.log 2>&1")
+
+    if station_vms:
+        print(f"  Starting {num_stations} repeater station(s), one per station VM...")
+        rep_threads = [node.execute_thread(_station_cmd(i))
+                       for i, node in enumerate(station_nodes, start=1)]
+    else:
+        print(f"  Starting {num_stations} repeater station(s) on the switch node...")
+        station_cmds = " & ".join(_station_cmd(i) for i in range(1, num_stations + 1))
+        rep_threads = [switch.execute_thread(f"{station_cmds} & wait")]
     time.sleep(8)
 
     print("  Starting Alice (register host)...")
     alice_thread = alice.execute_thread(
-        f"{runner} --role alice --name alice --seed 1 "
+        f"{runner} --role alice --name alice --seed {1 + 100 * seed_base} "
         f"--host {bob_data_ip} --bob-host {bob_data_ip} "
-        f"--repeater-host {station_ip} "
+        f"--repeater-host {station_ips[0]} --repeater-hosts {','.join(station_ips)} "
         f"{common} 2>&1 | tee /tmp/rep_alice.log")
 
     print("  Waiting for the chain to complete...")
     a_out = alice_thread.result()
     time.sleep(5)
     outs = {"alice": a_out}
-    for who, th in (("bob", bob_thread), ("stations", rep_thread)):
+    for who, th in (("bob", bob_thread),
+                    *((f"stations{j}", t) for j, t in enumerate(rep_threads))):
         try:
             outs[who] = th.result()
         except Exception as e:
@@ -2039,7 +2250,8 @@ def run_sequence_repeater(slice_obj, *, num_pairs=20000, fidelity=0.95,
     # station outputs went to per-station log files (they ran backgrounded)
     m_res = []
     for i in range(1, num_stations + 1):
-        log, _ = switch.execute(f"tail -1 /tmp/rep_station{i}.log", quiet=True)
+        host = station_nodes[i - 1] if station_vms else switch
+        log, _ = host.execute(f"tail -1 /tmp/rep_station{i}.log", quiet=True)
         r = _parse(log)
         if r:
             m_res.append(r)

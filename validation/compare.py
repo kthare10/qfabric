@@ -33,6 +33,9 @@ import os
 import subprocess
 import sys
 import tempfile
+import shlex
+import time
+from dataclasses import replace
 from pathlib import Path
 from typing import Optional
 
@@ -92,9 +95,14 @@ def run_backend_subprocess(
         )
         return _result_from_stdout(proc.stdout, proc.stderr, proc.returncode,
                                    platform, scenario.name)
+    except subprocess.TimeoutExpired:
+        return ValidationResult(
+            platform=platform, scenario_name=scenario.name, status="TIMEOUT",
+            extra={"reason": f"exceeded {timeout:g}s subprocess timeout"},
+        )
     except Exception as e:
         return ValidationResult(
-            platform=platform, scenario_name=scenario.name,
+            platform=platform, scenario_name=scenario.name, status="ERROR",
             extra={"error": f"{platform} subprocess error: {e}"},
         )
     finally:
@@ -121,7 +129,7 @@ def _result_from_stdout(stdout: str, stderr: str, rc, platform: str,
             pass  # fall through to error reporting with detail below
     detail = (stderr or stdout or "no output").strip()[-600:]
     return ValidationResult(
-        platform=platform, scenario_name=scenario_name,
+        platform=platform, scenario_name=scenario_name, status="ERROR",
         extra={"error": f"{platform} produced no result (rc={rc})", "detail": detail},
     )
 
@@ -129,7 +137,8 @@ def _result_from_stdout(stdout: str, stderr: str, rc, platform: str,
 def run_backend_on_node(node, venv_python: str, module: str, platform: str,
                         scenario_name: str = "fabric",
                         remote_dir: str = "~/qfabric",
-                        scenario_file: str = "scenario.yml") -> ValidationResult:
+                        scenario_file: str = "scenario.yml",
+                        timeout: float = 900.0) -> ValidationResult:
     """Run a backend adapter ON a FABRIC node (via fablib `node.execute`).
 
     The node must already have the qfabric repo at `remote_dir` (qne + validation)
@@ -138,14 +147,59 @@ def run_backend_on_node(node, venv_python: str, module: str, platform: str,
     we parse back into a ValidationResult. `node` is any object with an
     `.execute(cmd, quiet=...)` method returning (stdout, stderr).
     """
-    cmd = (f"cd {remote_dir} && PYTHONPATH=. {venv_python} -m {module} "
-           f"{scenario_file} --json -")
+    remote_seconds = max(1, int(timeout))
+    python_q = shlex.quote(venv_python)
+    missing = "___QFABRIC_BACKEND_MISSING___"
+    rc_marker = "___QFABRIC_RC___"
+    adapter = (f"PYTHONPATH=. {python_q} -m {shlex.quote(module)} "
+               f"{shlex.quote(scenario_file)} --json -")
+    # Two independent bounds are intentional: GNU timeout kills the simulator on
+    # the node, while node.execute(timeout=...) bounds the FABRIC SSH execution.
+    script = (
+        f"cd {remote_dir} && if [ ! -x {python_q} ]; then "
+        f"printf '%s\\n' '{missing}{venv_python}'; else "
+        f"timeout --kill-after=10s {remote_seconds}s {adapter}; "
+        f"rc=$?; printf '\\n%s%s\\n' '{rc_marker}' \"$rc\"; fi"
+    )
+    # fablib's execute(timeout=...) prepends GNU timeout directly, so hand it a
+    # real executable rather than a compound shell expression beginning with cd.
+    cmd = f"bash -lc {shlex.quote(script)}"
+    started = time.monotonic()
     try:
-        stdout, stderr = node.execute(cmd, quiet=True)
+        stdout, stderr = node.execute(cmd, quiet=True, timeout=remote_seconds + 20)
     except Exception as e:
+        if "timeout" in str(e).lower() or "timed out" in str(e).lower():
+            return ValidationResult(
+                platform=platform, scenario_name=scenario_name, status="TIMEOUT",
+                extra={"reason": f"exceeded {timeout:g}s SSH/exec timeout"},
+            )
         return ValidationResult(platform=platform, scenario_name=scenario_name,
+                                status="ERROR",
                                 extra={"error": f"{platform} on-node execute failed: {e}"})
-    return _result_from_stdout(stdout, stderr, "n/a", platform, scenario_name)
+    if missing in (stdout or ""):
+        return ValidationResult(
+            platform=platform, scenario_name=scenario_name, status="SKIPPED",
+            extra={"reason": f"backend python does not exist: {venv_python}"},
+        )
+    rc_text = (stdout or "").split(rc_marker, 1)
+    if len(rc_text) == 2:
+        try:
+            rc = int(rc_text[1].splitlines()[0])
+        except (ValueError, IndexError):
+            rc = "n/a"
+        if rc in (124, 137):
+            return ValidationResult(
+                platform=platform, scenario_name=scenario_name, status="TIMEOUT",
+                extra={"reason": f"exceeded {timeout:g}s remote timeout"},
+            )
+    else:
+        rc = "n/a"
+        if time.monotonic() - started >= timeout:
+            return ValidationResult(
+                platform=platform, scenario_name=scenario_name, status="TIMEOUT",
+                extra={"reason": f"exceeded {timeout:g}s SSH/exec timeout"},
+            )
+    return _result_from_stdout(stdout, stderr, rc, platform, scenario_name)
 
 
 def compare_results(
@@ -206,8 +260,12 @@ def backend_status(result: ValidationResult) -> tuple[str, str]:
     Only "ok" backends take part in the pass/fail comparison; the others are
     reported as SKIPPED so a missing simulator never masquerades as a PASS.
     """
-    if result.extra.get("error"):
-        return "unavailable", str(result.extra["error"])
+    if result.status == "TIMEOUT":
+        return "timeout", str(result.extra.get("reason", "run timed out"))
+    if result.status == "SKIPPED":
+        return "unavailable", str(result.extra.get("reason", "backend skipped"))
+    if result.status == "ERROR" or result.extra.get("error"):
+        return "unavailable", str(result.extra.get("error", "backend error"))
     if result.sifted_bits <= 0:
         return "no_data", "produced 0 sifted bits"
     return "ok", ""
@@ -222,6 +280,8 @@ def print_backend_summary(results: list[ValidationResult]) -> list[ValidationRes
         if status == "ok":
             print(f"  [OK]      {r.platform}: QBER={r.qber:.4f}, sifted={r.sifted_bits}")
             ok_results.append(r)
+        elif status == "timeout":
+            print(f"  [TIMEOUT] {r.platform}: {detail}")
         elif status == "unavailable":
             print(f"  [SKIPPED] {r.platform}: unavailable ({detail})")
             node_detail = r.extra.get("detail")
@@ -254,10 +314,14 @@ def load_fabric_result(path: str | Path) -> Optional[ValidationResult]:
     except json.JSONDecodeError:
         return None
     sifted = d.get("sifted_bits", 0)
+    cfg = d.get("config", {})
+    ch = cfg.get("channel", {})
+    det = cfg.get("detector", {})
+    proto = cfg.get("protocol", {})
     # The live BB84 run estimates QBER from a sample_fraction of the sifted key,
     # so its QBER has the variance of that smaller sample — record it for the
     # tolerance computation (fall back to a 10% sample if not stated).
-    sample_frac = d.get("config", {}).get("protocol", {}).get("sample_fraction", 0.1)
+    sample_frac = proto.get("sample_fraction", 0.1)
     qber_sample_bits = d.get("num_sampled") or max(1, int(sifted * sample_frac))
     return ValidationResult(
         platform="qfabric",
@@ -269,7 +333,17 @@ def load_fabric_result(path: str | Path) -> Optional[ValidationResult]:
         raw_key_rate=d.get("raw_key_rate", 0.0),
         secure_key_rate=d.get("secure_key_rate", 0.0),
         elapsed_seconds=d.get("elapsed_seconds", 0.0),
-        extra={"source": "FABRIC testbed", "qber_sample_bits": qber_sample_bits},
+        extra={
+            "source": "FABRIC testbed",
+            "source_model": "single_photon_per_pulse",
+            "mean_photon_num": proto.get("mean_photon_num", 1.0),
+            "mean_photon_num_applied": False,
+            "detector_efficiency": det.get("efficiency", 0.8),
+            "dark_count_rate_hz": det.get("dark_count_rate", 10.0),
+            "detection_window_seconds": det.get("detection_window", 1e-9),
+            "polarization_fidelity": ch.get("polarization_fidelity", 1.0),
+            "qber_sample_bits": qber_sample_bits,
+        },
     )
 
 
@@ -286,6 +360,8 @@ def scenario_from_fabric_result(path: str | Path) -> ValidationScenario:
         polarization_fidelity=ch.get("polarization_fidelity", 1.0),
         detector_efficiency=det.get("efficiency", 0.8),
         dark_count_rate_hz=det.get("dark_count_rate", 10.0),
+        detection_window_seconds=det.get("detection_window", 1e-9),
+        mean_photon_num=proto.get("mean_photon_num", 1.0),
         num_photons=proto.get("num_photons", d.get("photons_sent", 100_000)),
         sample_fraction=proto.get("sample_fraction", 0.1),
         seed=cfg.get("seed", 42),
@@ -308,6 +384,10 @@ def run_all_platforms(
     if qfabric_result is not None:
         print("  Using QFabric FABRIC testbed result...")
         results = [qfabric_result]
+        if qfabric_result.photons_sent > 0:
+            # The measured run is authoritative: references receive exactly the
+            # same number of pulse slots even if the input YAML was stale.
+            scenario = replace(scenario, num_photons=qfabric_result.photons_sent)
     else:
         print("  Running QFabric (simulated)...")
         results = [run_qfabric_bb84_simulated(scenario)]

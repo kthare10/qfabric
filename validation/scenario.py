@@ -24,6 +24,7 @@ to QFabric, SeQUeNCe, and NetSquid parameter spaces.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import math
 from pathlib import Path
 from typing import Any
 
@@ -44,7 +45,9 @@ class ValidationScenario:
     attenuation_db_per_km: float = 0.2
     detector_efficiency: float = 0.8
     dark_count_rate_hz: float = 10.0
+    detection_window_seconds: float = 1e-9
     polarization_fidelity: float = 1.0
+    mean_photon_num: float = 1.0
     num_photons: int = 100_000
     sample_fraction: float = 0.1
     seed: int = 42
@@ -57,6 +60,28 @@ class ValidationScenario:
             attenuation_db_per_km=self.attenuation_db_per_km,
         )).loss_probability
 
+    @property
+    def expected_signal_click_probability(self) -> float:
+        """Weak-coherent signal yield for one pulse: 1-exp(-eta*mu)."""
+        transmission = 1.0 - self.expected_loss_probability
+        eta_mu = self.detector_efficiency * transmission * self.mean_photon_num
+        return 1.0 - math.exp(-eta_mu)
+
+    @property
+    def expected_gate_qber(self) -> float:
+        """Analytical gated-detector QBER used to diagnose backend mappings.
+
+        e = (e0*Y0 + e_det*(1-exp(-eta*mu))) / Q, with e0=1/2,
+        e_det=(1-F)/2, Y0=dark_rate*window, and Q=Y0+signal.
+        """
+        y0 = self.dark_count_rate_hz * self.detection_window_seconds
+        signal = self.expected_signal_click_probability
+        gain = y0 + signal
+        if gain <= 0:
+            return 0.0
+        e_det = (1.0 - self.polarization_fidelity) / 2.0
+        return (0.5 * y0 + e_det * signal) / gain
+
     def to_flat_dict(self) -> dict[str, Any]:
         """Flat dict (keys == field names) so it round-trips through from_yaml().
 
@@ -68,7 +93,9 @@ class ValidationScenario:
             "attenuation_db_per_km": self.attenuation_db_per_km,
             "detector_efficiency": self.detector_efficiency,
             "dark_count_rate_hz": self.dark_count_rate_hz,
+            "detection_window_seconds": self.detection_window_seconds,
             "polarization_fidelity": self.polarization_fidelity,
+            "mean_photon_num": self.mean_photon_num,
             "num_photons": self.num_photons,
             "sample_fraction": self.sample_fraction,
             "seed": self.seed,
@@ -96,6 +123,8 @@ class ValidationScenario:
                 polarization_fidelity=channel.get("polarization_fidelity", 1.0),
                 detector_efficiency=detector.get("efficiency", 0.8),
                 dark_count_rate_hz=detector.get("dark_count_rate", 10.0),
+                detection_window_seconds=detector.get("detection_window", 1e-9),
+                mean_photon_num=protocol.get("mean_photon_num", 1.0),
                 num_photons=protocol.get("num_photons", 100_000),
                 sample_fraction=protocol.get("sample_fraction", 0.1),
                 seed=data.get("seed", 42),
@@ -138,6 +167,7 @@ class ValidationResult:
     """Results from running a scenario on one platform."""
     platform: str  # "qfabric", "sequence", or "netsquid"
     scenario_name: str
+    status: str = "OK"
     photons_sent: int = 0
     photons_received: int = 0
     sifted_bits: int = 0
@@ -151,6 +181,7 @@ class ValidationResult:
         return {
             "platform": self.platform,
             "scenario_name": self.scenario_name,
+            "status": self.status,
             "photons_sent": self.photons_sent,
             "photons_received": self.photons_received,
             "sifted_bits": self.sifted_bits,
@@ -166,6 +197,7 @@ class ValidationResult:
         return {
             "platform": self.platform,
             "scenario_name": self.scenario_name,
+            "status": self.status,
             "photons_sent": self.photons_sent,
             "photons_received": self.photons_received,
             "sifted_bits": self.sifted_bits,
@@ -181,7 +213,7 @@ class ValidationResult:
         """Reconstruct from a to_payload() dict (e.g. a subprocess backend's output)."""
         d = dict(d)
         known = {
-            "platform", "scenario_name", "photons_sent", "photons_received",
+            "platform", "scenario_name", "status", "photons_sent", "photons_received",
             "sifted_bits", "qber", "raw_key_rate", "secure_key_rate",
             "elapsed_seconds", "extra",
         }

@@ -26,7 +26,8 @@ canonical BB84 example (sequence-toolbox/SeQUeNCe, example/qkd): two QKDNodes
 paired with `pair_bb84_protocols`, real QuantumChannels carrying
 `polarization_fidelity` (which is the QBER source), Alice's light source and
 Bob's two detectors configured, and key generation kicked off by scheduling the
-protocol's `push` as a timeline Event. QBER comes from `protocol_stack[0].error_rates`.
+protocol's `push` as a timeline Event. The adapter limits that target-key API to
+one pulse train and computes QBER from the resulting matched sifted bits.
 
 Unit note: SeQUeNCe distances are in metres and attenuation in dB/m, so we pass
 `distance_km*1000` and `attenuation_db_per_km/1000`.
@@ -67,6 +68,20 @@ class _KeyConsumer:
         pass
 
 
+def sequence_detector_parameters(scenario: ValidationScenario,
+                                 frequency_hz: float = 80e6) -> dict[str, float]:
+    """Translate QFabric's one-dark-draw-per-gate model to SeQUeNCe.
+
+    SeQUeNCe runs independent continuous Poisson processes on two detectors, so
+    each detector gets rate = (dark_rate * gate_window) * pulse_frequency / 2.
+    """
+    probability = scenario.dark_count_rate_hz * scenario.detection_window_seconds
+    return {
+        "dark_probability_per_gate": probability,
+        "dark_rate_per_detector_hz": probability * frequency_hz / 2.0,
+    }
+
+
 def run_sequence_bb84(scenario: ValidationScenario) -> ValidationResult:
     """Execute BB84 on SeQUeNCe's native QKD stack."""
     try:
@@ -80,9 +95,8 @@ def run_sequence_bb84(scenario: ValidationScenario) -> ValidationResult:
     except ImportError as e:
         print("SeQUeNCe not installed. Install with: pip install 'sequence>=0.8.1,<1.0'")
         return ValidationResult(
-            platform="sequence",
-            scenario_name=scenario.name,
-            extra={"error": f"sequence not installed ({e})"},
+            platform="sequence", scenario_name=scenario.name, status="SKIPPED",
+            extra={"reason": f"sequence import failed ({e})"},
         )
 
     try:
@@ -90,11 +104,18 @@ def run_sequence_bb84(scenario: ValidationScenario) -> ValidationResult:
 
         distance_m = scenario.distance_km * 1000.0
         attenuation_db_m = scenario.attenuation_db_per_km / 1000.0  # SeQUeNCe uses dB/m
-        keysize = 256
-        num_keys = 50  # ~12800 sifted bits -> QBER 1sigma ~ 0.0009 (tighter estimate,
-                       # so the distance-to-distance QBER wiggle is clearly within noise)
+        pulse_budget = scenario.num_photons
+        mean_photon_num = scenario.mean_photon_num
+        frequency_hz = 80e6
+        # BB84 chooses a pulse-train length as keysize / mu.  Give it one train
+        # whose length is the requested budget, then suppress the follow-up train
+        # that its target-key API would otherwise schedule after a lossy batch.
+        keysize = max(1, round(pulse_budget * mean_photon_num))
+        pulse_seconds = pulse_budget / frequency_hz
+        propagation_seconds = scenario.distance_km * 1000.0 / 2e8
+        stop_time_ps = int((pulse_seconds + 8 * propagation_seconds + 1e-3) * 1e12)
 
-        tl = Timeline(1e13)  # ps; finite num_keys stops the run early
+        tl = Timeline(stop_time_ps)
         tl.show_progress = False
 
         alice = QKDNode("alice", tl, stack_size=1)
@@ -130,16 +151,18 @@ def run_sequence_bb84(scenario: ValidationScenario) -> ValidationResult:
         cc1.set_ends(bob, alice.name)
 
         # Alice's light source (without this, no photons are emitted!).
-        alice.update_lightsource_params("frequency", 80e6)
-        # Weak-coherent source at SeQUeNCe's default mean_photon_num=0.1 (matches the
-        # canonical example/qkd/qkd.ipynb; more single-photon-like than a mean of 1, and
-        # avoids wasting photons on multi-photon pulses). photons_sent is the ACTUAL
-        # emitted-photon count (LightSource.photon_counter — a Poisson draw per pulse), so
-        # sift-yield = sifted / photons_sent is per-emitted-photon, comparable to the emulation.
-        alice.update_lightsource_params("mean_photon_num", 0.1)
+        alice.update_lightsource_params("frequency", frequency_hz)
+        alice.update_lightsource_params("mean_photon_num", mean_photon_num)
         # Bob's two detectors.
+        # SeQUeNCe schedules dark counts continuously on TWO detectors. QFabric
+        # instead draws one random-bit dark click per configured gate. Translate
+        # Y0 = rate * gate into two continuous Poisson rates so the total expected
+        # dark clicks per pulse is the same: 2*r_seq/f = Y0.
+        dark_mapping = sequence_detector_parameters(scenario, frequency_hz)
+        dark_probability = dark_mapping["dark_probability_per_gate"]
+        sequence_dark_rate = dark_mapping["dark_rate_per_detector_hz"]
         det = {"efficiency": scenario.detector_efficiency,
-               "dark_count": scenario.dark_count_rate_hz,
+               "dark_count": sequence_dark_rate,
                "time_resolution": 10, "count_rate": 50e6}
         for i in range(2):
             for name, val in det.items():
@@ -150,48 +173,80 @@ def run_sequence_bb84(scenario: ValidationScenario) -> ValidationResult:
         consumer.lower_protocols.append(alice.protocol_stack[0])
         alice.protocol_stack[0].upper_protocols.append(consumer)
 
-        # Kick off key generation by scheduling push(keysize, num_keys) at t=0.
-        process = Process(alice.protocol_stack[0], "push", [keysize, num_keys])
+        # SeQUeNCe's BB84 API is target-key based. Limit both sides to one optical
+        # train; the rest of the timeline remains available for basis exchange.
+        alice_bb84 = alice.protocol_stack[0]
+        bob_bb84 = bob.protocol_stack[0]
+        original_begin = alice_bb84.begin_photon_pulse
+        original_end = bob_bb84.end_photon_pulse
+        calls = {"begin": 0, "end": 0}
+
+        def begin_once():
+            calls["begin"] += 1
+            if calls["begin"] == 1:
+                original_begin()
+
+        def end_once():
+            calls["end"] += 1
+            if calls["end"] == 1:
+                original_end()
+
+        alice_bb84.begin_photon_pulse = begin_once
+        bob_bb84.end_photon_pulse = end_once
+        process = Process(alice_bb84, "push", [keysize, 1, stop_time_ps])
         tl.schedule(Event(0, process))
 
         tl.init()
         tl.run()
 
-        # SeQUeNCe appends one entry to error_rates per generated key.
-        error_rates = list(getattr(alice.protocol_stack[0], "error_rates", []) or [])
-        qber = float(np.mean(error_rates)) if error_rates else 0.0
-        num_generated = len(error_rates) or len(consumer.keys)
-        sifted_bits = keysize * num_generated
+        alice_bits = list(getattr(alice_bb84, "key_bits", []) or [])
+        bob_bits = list(getattr(bob_bb84, "key_bits", []) or [])
+        sifted_bits = min(len(alice_bits), len(bob_bits))
+        errors = sum(a != b for a, b in zip(alice_bits[:sifted_bits],
+                                            bob_bits[:sifted_bits]))
+        qber = errors / sifted_bits if sifted_bits else 0.0
 
         from qne.bb84 import BB84Protocol
         secure_fraction = BB84Protocol.secure_key_fraction(qber)
 
-        # MEASURED emitted-photon count from the light source's own Poisson counter —
-        # NOT a nominal echo and NOT the raw pulse-slot count. SeQUeNCe BB84 is a
-        # target-sifted-length model (it sends as many pulses as the loss demands to
-        # reach num_keys keys), so this rises with distance. sift-yield = sifted /
-        # photons_sent overlays with the emulation's sifted / photon-budget (~e^{-atten*L}).
         light_source = alice.components[alice.protocol_stack[0].ls_name]
-        photons_sent = int(light_source.photon_counter)
-        sift_yield = sifted_bits / photons_sent if photons_sent > 0 else 0.0
+        emitted_photons = int(light_source.photon_counter)
+        sift_yield = sifted_bits / pulse_budget if pulse_budget > 0 else 0.0
         return ValidationResult(
             platform="sequence",
             scenario_name=scenario.name,
-            photons_sent=photons_sent,
+            photons_sent=pulse_budget,
             sifted_bits=sifted_bits,
             qber=qber,
             raw_key_rate=sift_yield,                    # sifted bits per photon sent (yield)
             secure_key_rate=sift_yield * secure_fraction,
             extra={"sequence_version": getattr(sequence, "__version__", "unknown"),
-                   "num_keys": num_generated,
+                   "pulse_budget": pulse_budget,
+                   "emitted_photons": emitted_photons,
+                   "mean_photon_num": mean_photon_num,
+                   "mean_photon_num_applied": True,
+                   "source_model": "weak_coherent_poisson",
+                   "detector_efficiency": scenario.detector_efficiency,
+                   "polarization_fidelity": scenario.polarization_fidelity,
+                   "detection_window_seconds": scenario.detection_window_seconds,
+                   "configured_dark_count_rate_hz": scenario.dark_count_rate_hz,
+                   "sequence_dark_count_rate_hz_per_detector": sequence_dark_rate,
+                   "dark_count_probability_per_gate": dark_probability,
+                   # Expected gated-model QBER:
+                   # e=(0.5*Y0 + e_det*(1-exp(-eta*mu))) / (Y0+signal).
+                   # Before this translation SeQUeNCe used mu=0.1 and continuous
+                   # 100 kHz darks on both detectors, so it intentionally did NOT
+                   # represent the same physical point as QFabric.
+                   "expected_gate_qber": scenario.expected_gate_qber,
                    "sift_yield": sift_yield,
                    "qber_sample_bits": sifted_bits},  # QBER over the full key
         )
-    except Exception as e:  # API drift / runtime issue → honest SKIP, never fake pass
+    except Exception as e:  # API drift / runtime issue → honest ERROR, never fake pass
         import traceback
         return ValidationResult(
             platform="sequence",
             scenario_name=scenario.name,
+            status="ERROR",
             extra={"error": f"sequence run failed: {e}",
                    "traceback": traceback.format_exc()},
         )

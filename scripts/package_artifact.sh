@@ -43,7 +43,7 @@ EXCLUDES=(
   --exclude='.venv' --exclude='venv' --exclude='.venv-*'
   --exclude='__pycache__' --exclude='*.pyc' --exclude='.pytest_cache'
   --exclude='*.egg-info' --exclude='dist' --exclude='build'
-  --exclude='.idea' --exclude='.vscode' --exclude='.DS_Store' --exclude='.ipynb_checkpoints'
+  --exclude='wheels' --exclude='.idea' --exclude='.vscode' --exclude='.DS_Store' --exclude='.ipynb_checkpoints'
   --exclude='._*' --exclude='cc-usage-log.md' --exclude='*.log' --exclude='*.pcap'
   # Run outputs: exclude the directories wholesale, at any depth (root results/
   # and qne-sequence/results/). Naming individual files here silently rots --

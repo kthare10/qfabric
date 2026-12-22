@@ -18,6 +18,7 @@
 """Tests for the cross-validation framework and reference BB84 model."""
 
 import json
+import subprocess
 from unittest.mock import Mock
 
 import pytest
@@ -28,6 +29,7 @@ from validation import compare
 from validation.compare import backend_status, compare_results
 from validation.reference_bb84 import reference_bb84
 from validation.run_qfabric import run_qfabric_bb84_simulated
+from validation.run_sequence import sequence_detector_parameters
 from validation.scenario import ValidationResult, ValidationScenario
 
 
@@ -76,6 +78,55 @@ class TestBackendStatus:
                              sifted_bits=100, qber=0.01)
         assert backend_status(r)[0] == "ok"
 
+    def test_timeout_status(self):
+        r = ValidationResult(platform="sequence", scenario_name="t", status="TIMEOUT",
+                             extra={"reason": "deadline"})
+        assert backend_status(r) == ("timeout", "deadline")
+
+
+class TestBackendExecutionBounds:
+    def test_subprocess_timeout_returns_timeout_status(self, monkeypatch):
+        monkeypatch.setattr(compare.subprocess, "run", Mock(side_effect=subprocess.TimeoutExpired(
+            cmd=["python"], timeout=3,
+        )))
+        result = compare.run_backend_subprocess(
+            "python", "validation.run_sequence", "sequence", _scenario(), timeout=3,
+        )
+        assert result.status == "TIMEOUT"
+        assert "3s" in result.extra["reason"]
+
+    def test_missing_node_venv_is_skipped_quickly(self):
+        node = Mock()
+        node.execute.return_value = (
+            "___QFABRIC_BACKEND_MISSING___.venv-nsq/bin/python\n", "",
+        )
+        result = compare.run_backend_on_node(
+            node, ".venv-nsq/bin/python", "validation.run_netsquid", "netsquid",
+            timeout=12,
+        )
+        assert result.status == "SKIPPED"
+        assert "does not exist" in result.extra["reason"]
+        command = node.execute.call_args.args[0]
+        assert "timeout --kill-after=10s 12s" in command
+        assert node.execute.call_args.kwargs["timeout"] == 32
+
+    def test_measured_pulse_budget_is_passed_to_all_references(self, monkeypatch):
+        seen = []
+
+        def fake_backend(_python, _module, platform, scenario, timeout=900.0):
+            seen.append((platform, scenario.num_photons))
+            return ValidationResult(platform=platform, scenario_name=scenario.name,
+                                    photons_sent=scenario.num_photons, sifted_bits=1)
+
+        monkeypatch.setattr(compare, "SEQUENCE_PYTHON", "/seq/python")
+        monkeypatch.setattr(compare, "NETSQUID_PYTHON", "/nsq/python")
+        monkeypatch.setattr(compare, "run_backend_subprocess", fake_backend)
+        measured = ValidationResult(platform="qfabric", scenario_name="t",
+                                    photons_sent=12_345, sifted_bits=10)
+        results = compare.run_all_platforms(_scenario(num_photons=99), measured)
+        assert [r.photons_sent for r in results] == [12_345, 12_345, 12_345]
+        assert seen == [("sequence", 12_345), ("netsquid", 12_345)]
+
 
 class TestThreeWayComparison:
     @pytest.mark.parametrize("results", [
@@ -118,6 +169,14 @@ class TestSharedLossModel:
         ))
         assert deploy_fabric.loss_probability(distance_km, 0.2) == config.loss_probability
         assert _scenario(distance_km=distance_km).expected_loss_probability == config.loss_probability
+
+    def test_sequence_dark_counts_are_translated_to_the_gate_window(self):
+        scenario = _scenario(distance_km=100, dark_count_rate_hz=100_000,
+                             detection_window_seconds=1e-9, mean_photon_num=1.0)
+        mapping = sequence_detector_parameters(scenario, frequency_hz=80e6)
+        assert mapping["dark_probability_per_gate"] == pytest.approx(1e-4)
+        assert mapping["dark_rate_per_detector_hz"] == pytest.approx(4000.0)
+        assert scenario.expected_gate_qber == pytest.approx(0.016073, abs=1e-5)
 
 
 class TestFabricLossUpdates:
@@ -284,7 +343,9 @@ class TestFabricLossUpdates:
         monkeypatch.setattr(deploy_fabric, "configure_switch", calls.configure)
         monkeypatch.setattr(deploy_fabric, "set_channel_loss", calls.loss)
         monkeypatch.setattr(deploy_fabric, "run_bb84", calls.run)
-        rows = deploy_fabric.run_all_scenarios_on_fabric(Mock(), cross_validate=False)
+        rows = deploy_fabric.run_all_scenarios_on_fabric(
+            Mock(), cross_validate=False, reps=1,
+        )
 
         assert [call[0] for call in calls.mock_calls] == [
             "configure", "loss", "run", "loss", "run",
@@ -299,3 +360,30 @@ class TestFabricLossUpdates:
         assert "error" not in rows[1]
         assert "traceback" not in rows[1]
         assert json.loads((tmp_path / "results" / "all_scenarios.json").read_text()) == rows
+
+    def test_resume_skips_completed_point(self, tmp_path, monkeypatch):
+        scenarios_dir = tmp_path / "validation" / "scenarios"
+        scenarios_dir.mkdir(parents=True)
+        (scenarios_dir / "sweep_distance.yml").write_text(
+            "sweep:\n  parameter: distance_km\n  values: [1]\n",
+        )
+        results_dir = tmp_path / "results"
+        results_dir.mkdir()
+        done = {"key": "sweep_distance:distance_km=1:rep=0",
+                "group": "sweep_distance", "scenario": "distance_km=1", "rep": 0,
+                "distance_km": 1, "attenuation_db_per_km": 0.2,
+                "polarization_fidelity": 1.0, "backends": []}
+        (results_dir / "all_scenarios.json").write_text(json.dumps([done]))
+        monkeypatch.setattr(deploy_fabric, "PROJECT_DIR", tmp_path)
+        configure = Mock()
+        run = Mock()
+        monkeypatch.setattr(deploy_fabric, "configure_switch", configure)
+        monkeypatch.setattr(deploy_fabric, "run_bb84", run)
+
+        rows = deploy_fabric.run_all_scenarios_on_fabric(
+            Mock(), cross_validate=False, reps=1,
+        )
+
+        assert rows == [done]
+        configure.assert_not_called()
+        run.assert_not_called()

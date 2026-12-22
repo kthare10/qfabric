@@ -54,7 +54,8 @@ def run_netsquid_bb84(scenario: ValidationScenario) -> ValidationResult:
         return ValidationResult(
             platform="netsquid",
             scenario_name=scenario.name,
-            extra={"error": "netsquid not installed"},
+            status="SKIPPED",
+            extra={"reason": "netsquid import failed (not installed)"},
         )
 
     try:
@@ -72,7 +73,10 @@ def run_netsquid_bb84(scenario: ValidationScenario) -> ValidationResult:
         n = scenario.num_photons
         loss_prob = scenario.expected_loss_probability
         eta = scenario.detector_efficiency
-        p_dc = scenario.dark_count_rate_hz * 1e-9  # per 1 ns window
+        p_dc = scenario.dark_count_rate_hz * scenario.detection_window_seconds
+        # This adapter is a one-qubit-per-pulse source, like QFabric's packet
+        # model. mean_photon_num is reported for transparency but only SeQUeNCe
+        # applies the weak-coherent Poisson source model.
 
         # NetSquid's own depolarizing channel models polarization imperfection.
         # depolar prob d on a matched basis yields QBER = d/2, so set d = 1 - F.
@@ -137,13 +141,23 @@ def run_netsquid_bb84(scenario: ValidationScenario) -> ValidationResult:
             raw_key_rate=n_sifted / n if n > 0 else 0.0,
             secure_key_rate=(n_sifted * secure_fraction) / n if n > 0 else 0.0,
             extra={"netsquid_version": getattr(ns, "__version__", "unknown"),
+                   "pulse_budget": n,
+                   "mean_photon_num": scenario.mean_photon_num,
+                   "mean_photon_num_applied": False,
+                   "source_model": "single_photon_per_pulse",
+                   "detector_efficiency": scenario.detector_efficiency,
+                   "polarization_fidelity": scenario.polarization_fidelity,
+                   "detection_window_seconds": scenario.detection_window_seconds,
+                   "dark_count_probability_per_gate": p_dc,
+                   "expected_gate_qber": scenario.expected_gate_qber,
                    "qber_sample_bits": n_sifted},  # QBER over the full key
         )
-    except Exception as e:  # API drift / runtime issue → honest SKIP, never fake pass
+    except Exception as e:  # API drift / runtime issue → honest ERROR, never fake pass
         import traceback
         return ValidationResult(
             platform="netsquid",
             scenario_name=scenario.name,
+            status="ERROR",
             extra={"error": f"netsquid run failed: {e}",
                    "traceback": traceback.format_exc()},
         )
