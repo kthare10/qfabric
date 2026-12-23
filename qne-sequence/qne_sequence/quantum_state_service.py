@@ -28,13 +28,32 @@ _PLUS = np.array([1, 1], dtype=complex) / np.sqrt(2.0)
 class QuantumStateService:
     """Owns the entangled register; serves create/measure to both parties."""
 
-    def __init__(self, seed: int = 0, memory_t2: float | None = None):
+    def __init__(self, seed: int = 0, memory_t2: float | None = None,
+                 memory_t1: float | None = None):
+        """``memory_t2`` (s) enables memory noise; ``memory_t1`` (s) sets the
+        relaxation time separately.
+
+        ``memory_t1=None`` means T1 = T2: the isotropic depolarizing memory of the
+        original model, bit-identical for a fixed seed. ``memory_t1=math.inf``
+        is pure dephasing. Physical memories need T2 <= 2*T1.
+        """
         self.register = QStateRegister(seed=seed)
         # deterministic measurement-sample stream, independent of the register's
         # own Werner sampling, so outcomes are reproducible from the service seed
         self._samp_rng = np.random.default_rng(seed + 7919)
         t2 = None if memory_t2 is None else float(memory_t2)
         self.memory_t2 = t2 if (t2 is not None and t2 > 0.0) else None
+        t1 = None if memory_t1 is None else float(memory_t1)
+        if t1 is not None and not t1 > 0.0:              # also rejects NaN
+            raise ValueError(f"memory_t1 must be > 0 (got {memory_t1}); use math.inf "
+                             "for pure dephasing or None for T1 = T2")
+        if t1 is not None and self.memory_t2 is None:
+            raise ValueError("memory_t1 needs memory_t2: T1 alone selects no memory model")
+        self.memory_t1 = (None if self.memory_t2 is None
+                          else (self.memory_t2 if t1 is None else t1))
+        if self.memory_t2 is not None and self.memory_t2 > 2.0 * self.memory_t1:
+            raise ValueError(f"unphysical memory: T2={self.memory_t2} s > 2*T1="
+                             f"{2.0 * self.memory_t1} s")
         self._born_s: dict[int, float | None] = {}
 
     @property
@@ -62,32 +81,46 @@ class QuantumStateService:
         for qubit_id in qubit_ids:
             self._born_s[qubit_id] = born
 
-    def _apply_memory_decay(self, qubit_id: int, current_time: float | None) -> float:
-        """Apply one-qubit depolarizing memory noise and return the decay factor.
+    def decay_factors(self, wait_s: float) -> tuple[float, float]:
+        """Pauli-channel eigenvalues (f_z, f_x) after ``wait_s`` in memory.
 
-        For enabled memory and a known modeled time, this applies a Pauli channel
-        whose Werner-weight multiplier is ``exp(-dt / t_mem)`` for that qubit.
+        f_z = exp(-t/T1) scales the Z correlator and f_x = f_y = exp(-t/T2) the
+        X and Y correlators (Pauli-twirled amplitude damping plus dephasing).
+        """
+        if self.memory_t2 is None or wait_s <= 0.0:
+            return 1.0, 1.0
+        return (float(math.exp(-wait_s / self.memory_t1)),
+                float(math.exp(-wait_s / self.memory_t2)))
+
+    def _apply_memory_decay(self, qubit_id: int, current_time: float | None) -> float:
+        """Apply one-qubit memory noise; return the X-correlator factor f_x.
+
+        The channel is the Pauli twirl of T1 relaxation plus T2 dephasing:
+        P(X) = P(Y) = (1 - f_z)/4 and P(Z) = (1 - 2 f_x + f_z)/4, with
+        f_z = exp(-dt/T1) and f_x = exp(-dt/T2). With T1 = T2 this is the
+        isotropic depolarizing channel P(X) = P(Y) = P(Z) = (1 - f)/4.
         """
         if self.memory_t2 is None or current_time is None:
             return 1.0
         wait_s = self.modeled_wait(qubit_id, current_time)
         if wait_s is None or wait_s <= 0.0:
             return 1.0
-        factor = float(math.exp(-wait_s / self.memory_t2))
-        if factor >= 1.0:
+        f_z, f_x = self.decay_factors(wait_s)
+        if f_z >= 1.0 and f_x >= 1.0:
             return 1.0
-        # One-qubit isotropic depolarizing channel represented as a random Pauli:
-        # P(I)=(1+3f)/4 and P(X)=P(Y)=P(Z)=(1-f)/4, with f=exp(-dt/t_mem).
+        p_x = (1.0 - f_z) / 4.0
+        p_z = max(0.0, (1.0 - 2.0 * f_x + f_z) / 4.0)
         # Y is equivalent to XZ up to global phase, so we sample from {I, X, Z, XZ}.
+        # Thresholds keep the original X, Z, Y order so T1 = T2 reproduces the
+        # isotropic model draw for draw.
         draw = float(self._samp_rng.random())
-        p_err = (1.0 - factor) / 4.0
-        if draw < p_err:
+        if draw < p_x:
             self.register.apply_pauli(qubit_id, x=1, z=0)    # X
-        elif draw < 2.0 * p_err:
+        elif draw < p_x + p_z:
             self.register.apply_pauli(qubit_id, x=0, z=1)    # Z
-        elif draw < 3.0 * p_err:
+        elif draw < 2.0 * p_x + p_z:
             self.register.apply_pauli(qubit_id, x=1, z=1)    # Y (up to phase)
-        return factor
+        return f_x
 
     def create_pairs(self, num_pairs: int, fidelity: float = 1.0,
                      loss_probability: float = 0.0,
@@ -201,3 +234,40 @@ class QuantumStateService:
         g = self.register._groups.pop(qubit_id, None)
         if g is not None and len(g.ids) == 1:
             pass  # single-qubit group fully removed
+
+
+# Key-basis mix per mode: (weight, angle) of the matched-basis key positions.
+# bbm92 keys on Z (0) and X (pi/2); e91 keys on pi/4 and pi/2, each half the time.
+_KEY_ANGLES = {"bbm92": ((0.5, 0.0), (0.5, math.pi / 2)),
+               "e91": ((0.5, math.pi / 4), (0.5, math.pi / 2))}
+
+
+def memory_predictions(svc: QuantumStateService, base_w: float,
+                       pair_waits: list[float], mode: str) -> dict:
+    """Closed-form predictions for pairs of Werner weight ``base_w`` whose
+    memories waited a summed ``pair_waits[k]`` seconds.
+
+    Swaps and Pauli memory noise keep pairs Bell-diagonal, so each correlator
+    multiplies along the chain: <ZZ> = w * exp(-sum dt/T1) and
+    <XX> = w * exp(-sum dt/T2). For X-Z-plane angles a and b,
+    E(a, b) = <ZZ> cos a cos b + <XX> sin a sin b, so QBER = (1 - E(t, t))/2
+    and CHSH S = sqrt(2) (<ZZ> + <XX>). ``werner_w_eff`` is the twirled weight
+    (<XX> + <YY> + <ZZ>)/3, equal to the old single-T value when T1 = T2.
+    """
+    if svc.memory_enabled and pair_waits:
+        cz = float(np.mean([base_w * svc.decay_factors(t)[0] for t in pair_waits]))
+        cx = float(np.mean([base_w * svc.decay_factors(t)[1] for t in pair_waits]))
+    else:
+        cz = cx = float(base_w)
+
+    def qber_at(theta: float) -> float:
+        e = cz * math.cos(theta) ** 2 + cx * math.sin(theta) ** 2
+        return (1.0 - e) / 2.0
+
+    angles = _KEY_ANGLES.get(mode, _KEY_ANGLES["bbm92"])
+    return {"werner_w_eff": (cz + 2.0 * cx) / 3.0,
+            "corr_zz_eff": cz, "corr_xx_eff": cx,
+            "qber_pred_eff": float(sum(wt * qber_at(th) for wt, th in angles)),
+            "qber_z_pred_eff": qber_at(0.0), "qber_x_pred_eff": qber_at(math.pi / 2),
+            "chsh_pred_eff": math.sqrt(2.0) * (cz + cx),
+            "t1_mem": svc.memory_t1}

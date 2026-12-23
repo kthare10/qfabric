@@ -577,6 +577,11 @@ def main(argv=None) -> int:
     ap.add_argument("--memory-t2", type=float, default=0.0,
                     help="entanglement protocols: memory coherence time in seconds "
                          "(modeled time). 0 disables memory decoherence.")
+    ap.add_argument("--memory-t1", type=float, default=None,
+                    help="entanglement protocols: memory relaxation time T1 in seconds "
+                         "(modeled time). Omit for T1 = T2 (isotropic depolarizing); "
+                         "'inf' = pure dephasing. Must be > 0, needs --memory-t2 and "
+                         "T2 <= 2*T1.")
     ap.add_argument("--efficiency", type=float, default=1.0)
     ap.add_argument("--dark-count-rate", type=float, default=0.0)
     ap.add_argument("--sample-fraction", type=float, default=0.1)
@@ -616,6 +621,14 @@ def main(argv=None) -> int:
                     help="intercept-resend eavesdropper: fraction of photons Eve taps "
                          "[0,1]. Adds QBER ~ 0.25*f on the sifted key (BB84 path).")
     args = ap.parse_args(argv)
+    if args.memory_t1 is not None:
+        # fail before any link is opened, never fall back to another memory model
+        from .quantum_state_service import QuantumStateService
+        try:
+            QuantumStateService(memory_t2=(args.memory_t2 if args.memory_t2 > 0.0 else None),
+                                memory_t1=args.memory_t1)
+        except ValueError as e:
+            ap.error(str(e))
 
     if args.role == "repeater" and args.protocol != "repeater":
         ap.error("--role repeater requires --protocol repeater")
@@ -653,6 +666,7 @@ def main(argv=None) -> int:
                             if args.repeater_hosts else None),
             channel_delay=channel_delay,
             memory_t2=(args.memory_t2 if args.memory_t2 > 0.0 else None),
+            memory_t1=args.memory_t1,
             # the chain never free-runs, so the global timeline needs only the
             # shared logical clock here -- no coordinator process
             logical_clock=bool(args.time_authority))
@@ -694,7 +708,8 @@ def main(argv=None) -> int:
             classical_iface=args.classical_iface,
             src_mac=args.src_mac, dst_mac=args.dst_mac,
             logical_clock=bool(args.time_authority),
-            memory_t2=(args.memory_t2 if args.memory_t2 > 0.0 else None))
+            memory_t2=(args.memory_t2 if args.memory_t2 > 0.0 else None),
+            memory_t1=args.memory_t1)
         print(json.dumps(result))
         return 0
 

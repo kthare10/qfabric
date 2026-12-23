@@ -18,11 +18,10 @@ at the shared un-sampled key positions, so the raw key never transits the link
 
 from __future__ import annotations
 
-import math
 import numpy as np
 
 from qne.bb84 import BB84Protocol
-from .quantum_state_service import QuantumStateService
+from .quantum_state_service import QuantumStateService, memory_predictions
 from .remote_qm import LogicalClock, RpcChannel, RemoteQuantumManager
 from .reconcile_link import (KeyVerificationError, bits_to_int, drive_cascade,
                              serve_parities)
@@ -56,7 +55,8 @@ def run_e91_node(role: int, name: str, peer: str, host: str, port: int, *,
                  src_mac: str | None = None,
                  dst_mac: str | None = None,
                  logical_clock: bool = False,
-                 memory_t2: float | None = None) -> dict:
+                 memory_t2: float | None = None,
+                 memory_t1: float | None = None) -> dict:
     """Run one side of a distributed E91/BBM92 session; return the result dict.
 
     ``channel_delay`` (ps) turns on lookahead pacing: every classical message is
@@ -95,7 +95,7 @@ def run_e91_node(role: int, name: str, peer: str, host: str, port: int, *,
         if role == 0:
             result = _run_alice(rpc, spec, key_codes, num_pairs, fidelity,
                                 loss_probability, mode, sample_fraction, seed,
-                                do_reconcile, fk_eps, memory_t2)
+                                do_reconcile, fk_eps, memory_t2, memory_t1)
         else:
             result = _run_bob(rpc, spec, key_codes, num_pairs, mode,
                               sample_fraction, seed, do_reconcile, cascade_passes,
@@ -124,14 +124,31 @@ def run_e91_node(role: int, name: str, peer: str, host: str, port: int, *,
                    # fidelity <Phi+|rho|Phi+> = (3w+1)/4 is what an experiment quotes
                    "werner_w": fidelity,
                    "t_mem": (float(memory_t2) if memory_t2 and memory_t2 > 0.0 else None),
+                   "t1_mem": ((float(memory_t1) if memory_t1 else float(memory_t2))
+                              if memory_t2 and memory_t2 > 0.0 else None),
                    "bell_fidelity": (3.0 * fidelity + 1.0) / 4.0})
     return result
 
 
+def _qber_by_basis(a_codes, a_bits, sample_idx, b_sample_bits) -> dict:
+    """Measured sample QBER split by key basis code: {code: {"qber", "n"}}.
+
+    Sampled positions are matched-basis key positions, so Alice's code is the
+    basis. Dephasing memories leave Z clean and degrade X; this exposes that.
+    """
+    err: dict[int, int] = {}
+    cnt: dict[int, int] = {}
+    for k, b in zip(sample_idx, b_sample_bits):
+        c = int(a_codes[int(k)])
+        cnt[c] = cnt.get(c, 0) + 1
+        err[c] = err.get(c, 0) + int(a_bits[int(k)] != b)
+    return {str(c): {"qber": err[c] / cnt[c], "n": cnt[c]} for c in sorted(cnt)}
+
+
 def _run_alice(rpc, spec, key_codes, num_pairs, fidelity, loss_probability,
                mode, sample_fraction, seed, do_reconcile, fk_eps=None,
-               memory_t2: float | None = None):
-    svc = QuantumStateService(seed=seed, memory_t2=memory_t2)
+               memory_t2: float | None = None, memory_t1: float | None = None):
+    svc = QuantumStateService(seed=seed, memory_t2=memory_t2, memory_t1=memory_t1)
     a_rng = np.random.default_rng(seed + 101)
     t_create = _modeled_time_s(rpc)
     pairs = svc.create_pairs(num_pairs, fidelity=fidelity,
@@ -196,11 +213,10 @@ def _run_alice(rpc, spec, key_codes, num_pairs, fidelity, loss_probability,
     detected_waits = [pair_waits[i] for i in range(num_pairs) if surviving[i]]
     mean_wait = float(np.mean(detected_waits)) if detected_waits else 0.0
     max_wait = float(max(detected_waits)) if detected_waits else 0.0
-    if svc.memory_enabled and detected_waits:
-        w_eff = float(np.mean([fidelity * math.exp(-wait_s / svc.memory_t2)
-                               for wait_s in detected_waits]))
-    else:
-        w_eff = fidelity
+    pred = memory_predictions(svc, fidelity, detected_waits, mode)
+    if mode != "e91":
+        pred["chsh_pred_eff"] = None
+    qber_basis = _qber_by_basis(a_codes, a_bits, sample_idx, b_sample_bits)
 
     summary = {"qber": qest.qber, "qber_ci": list(qest.confidence_interval),
                "num_sampled": qest.num_sampled, "chsh_s": chsh_s,
@@ -209,10 +225,8 @@ def _run_alice(rpc, spec, key_codes, num_pairs, fidelity, loss_probability,
                "final_key_bits": int(len(key_only) * secure_fraction),
                "mean_modeled_wait_s": mean_wait,
                "max_modeled_wait_s": max_wait,
-               "werner_w_eff": w_eff,
-               "qber_pred_eff": (1.0 - w_eff) / 2.0,
-               "chsh_pred_eff": (2.0 * math.sqrt(2.0) * w_eff
-                                  if mode == "e91" else None)}
+               "qber_by_basis": qber_basis,
+               **pred}
     rpc.send("SUMMARY", summary)
 
     # Cascade reconciliation: Bob drives, Alice answers parity queries over her

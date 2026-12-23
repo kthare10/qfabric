@@ -44,10 +44,10 @@ import numpy as np
 
 from qne.bb84 import BB84Protocol
 
-from .distributed_e91 import _key_positions
+from .distributed_e91 import _key_positions, _qber_by_basis
 from .e91 import _ANGLE, _CHSH, _MODES, chsh_value
 from .listener import Link, lookahead_report
-from .quantum_state_service import QuantumStateService
+from .quantum_state_service import QuantumStateService, memory_predictions
 from .reconcile_link import (KeyVerificationError, bits_to_int, drive_cascade,
                              serve_parities)
 from .remote_qm import LogicalClock, RpcChannel
@@ -81,7 +81,8 @@ def run_repeater_node(role: int, name: str, host: str, *, port_ab: int,
                       repeater_hosts: list[str] | None = None,
                       channel_delay: int = 0,
                       logical_clock: bool = False,
-                      memory_t2: float | None = None) -> dict:
+                      memory_t2: float | None = None,
+                      memory_t1: float | None = None) -> dict:
     """Run one node of the N-process repeater chain; return its result dict.
 
     Start order (listeners first): bob, stations, alice — though ``Link.connect``
@@ -202,7 +203,7 @@ def run_repeater_node(role: int, name: str, host: str, *, port_ab: int,
             sleep(0.5 + 0.25 * num_stations)
             result = _run_alice(rpc_stations, rpc_b, num_pairs, fidelity,
                                 loss_probability, mode, sample_fraction, seed,
-                                do_reconcile, fk_eps, memory_t2)
+                                do_reconcile, fk_eps, memory_t2, memory_t1)
     finally:
         for link in links:
             link.close()
@@ -230,6 +231,8 @@ def run_repeater_node(role: int, name: str, host: str, *, port_ab: int,
         # single-link Bell-state fidelity (3w+1)/4; end-to-end predictions below
         "werner_w": fidelity,
         "t_mem": (float(memory_t2) if memory_t2 and memory_t2 > 0.0 else None),
+        "t1_mem": ((float(memory_t1) if memory_t1 else float(memory_t2))
+                   if memory_t2 and memory_t2 > 0.0 else None),
         "bell_fidelity_link": (3.0 * fidelity + 1.0) / 4.0,
     })
     base_w = fidelity ** (num_stations + 1)
@@ -253,12 +256,12 @@ def _herald_hist(heralds) -> dict:
 
 def _run_alice(rpc_stations, rpc_b, num_pairs, fidelity, loss_probability, mode,
                sample_fraction, seed, do_reconcile, fk_eps,
-               memory_t2: float | None):
+               memory_t2: float | None, memory_t1: float | None = None):
     spec = _MODES[mode]
     key_codes = set(spec["key"])
     num_stations = len(rpc_stations)
     num_links = num_stations + 1
-    svc = QuantumStateService(seed=seed, memory_t2=memory_t2)
+    svc = QuantumStateService(seed=seed, memory_t2=memory_t2, memory_t1=memory_t1)
     loss_rng = np.random.default_rng(seed + 77)
     a_rng = np.random.default_rng(seed + 101)
 
@@ -359,11 +362,8 @@ def _run_alice(rpc_stations, rpc_b, num_pairs, fidelity, loss_probability, mode,
     mean_wait = float(np.mean(pair_wait_s)) if pair_wait_s else 0.0
     max_wait = float(max(pair_wait_s)) if pair_wait_s else 0.0
     base_w = fidelity ** num_links
-    if svc.memory_enabled and pair_wait_s:
-        pair_w = [base_w * math.exp(-wait_s / svc.memory_t2) for wait_s in pair_wait_s]
-        w_eff = float(np.mean(pair_w))
-    else:
-        w_eff = base_w
+    pred = memory_predictions(svc, base_w, pair_wait_s, mode)
+    qber_basis = _qber_by_basis(a_codes, a_bits, sample_idx, rec["b_sample_bits"])
 
     summary = {"qber": qest.qber, "qber_ci": list(qest.confidence_interval),
                "num_sampled": qest.num_sampled, "chsh_s": chsh_s,
@@ -377,9 +377,8 @@ def _run_alice(rpc_stations, rpc_b, num_pairs, fidelity, loss_probability, mode,
                "chsh_pred": chain_chsh(fidelity, num_links),
                "mean_modeled_wait_s": mean_wait,
                "max_modeled_wait_s": max_wait,
-               "werner_w_eff": w_eff,
-               "qber_pred_eff": (1.0 - w_eff) / 2.0,
-               "chsh_pred_eff": 2.0 * math.sqrt(2.0) * w_eff}
+               "qber_by_basis": qber_basis,
+               **pred}
     rpc_b.send("SUMMARY", summary)
 
     reconciled = False

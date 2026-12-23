@@ -2114,7 +2114,8 @@ def run_sequence_repeater(slice_obj, *, num_pairs=20000, fidelity=0.95,
                           auth_key=None, finite_key=False,
                           apply_correction=True, num_stations=1,
                           channel_delay="auto", time_authority=True,
-                          station_vms=False, memory_t2=None, seed_base=0):
+                          station_vms=False, memory_t2=None, memory_t1=None,
+                          seed_base=0):
     """Run the entanglement-swapping repeater chain across the slice.
 
     The repeater STATION(s) run on the switch node, physically between the
@@ -2137,7 +2138,8 @@ def run_sequence_repeater(slice_obj, *, num_pairs=20000, fidelity=0.95,
     ``station_vms=True`` runs station i on its own VM ``station{i}`` (created with
     create_slice(num_station_vms=K) and wired by setup_station_vms) instead of
     co-locating all stations on the switch node. ``memory_t2`` (seconds, modeled
-    time) enables memory decoherence; it needs the logical clock
+    time) enables memory decoherence; ``memory_t1`` sets the relaxation time
+    separately (None: T1 = T2, isotropic; ``math.inf``: pure dephasing). Both need the logical clock
     (time_authority=True). ``seed_base`` offsets every node's seed: with the
     logical clock the schedule is deterministic, so repetitions of one point must
     use different ``seed_base`` values to draw independent samples.
@@ -2183,11 +2185,15 @@ def run_sequence_repeater(slice_obj, *, num_pairs=20000, fidelity=0.95,
         # per node (a station serves two links off it) is the whole mechanism
         common += " --time-authority logical:0"
 
+    if memory_t1 is not None and not memory_t2:
+        raise ValueError("memory_t1 needs memory_t2 (T1 alone selects no memory model)")
     if memory_t2:
         if not time_authority:
             raise ValueError("memory_t2 needs time_authority=True (decay is charged "
                              "in modeled time)")
         common += f" --memory-t2 {memory_t2}"
+        if memory_t1 is not None:
+            common += f" --memory-t1 {memory_t1}"      # 'inf' -> pure dephasing
     if auth_key:
         common += f" --auth-key {auth_key}"
     if finite_key:
