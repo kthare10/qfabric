@@ -582,6 +582,22 @@ def main(argv=None) -> int:
                          "(modeled time). Omit for T1 = T2 (isotropic depolarizing); "
                          "'inf' = pure dephasing. Must be > 0, needs --memory-t2 and "
                          "T2 <= 2*T1.")
+    ap.add_argument("--drift", action="store_true",
+                    help="e91/bbm92: polarization drift on Bob's channel, tracked block by "
+                         "block from announcements that cross the link (needs "
+                         "--time-authority; see qne_sequence.drift)")
+    ap.add_argument("--drift-sigma", type=float, default=0.0,
+                    help="drift random-walk diffusion, rad/sqrt(s) (Bloch angle)")
+    ap.add_argument("--drift-omega", type=float, default=0.0,
+                    help="deterministic drift rate, rad/s (Bloch angle)")
+    ap.add_argument("--pair-rate-hz", type=float, default=100_000.0,
+                    help="drift: modeled pair emission rate")
+    ap.add_argument("--drift-block", type=int, default=1000,
+                    help="drift: pairs per tracking block")
+    ap.add_argument("--track-fraction", type=float, default=0.2,
+                    help="drift: fraction of each block's bits sacrificed for tracking")
+    ap.add_argument("--no-compensation", dest="compensation", action="store_false",
+                    help="drift: track but never move Bob's compensator (control run)")
     ap.add_argument("--efficiency", type=float, default=1.0)
     ap.add_argument("--dark-count-rate", type=float, default=0.0)
     ap.add_argument("--sample-fraction", type=float, default=0.1)
@@ -621,6 +637,19 @@ def main(argv=None) -> int:
                     help="intercept-resend eavesdropper: fraction of photons Eve taps "
                          "[0,1]. Adds QBER ~ 0.25*f on the sifted key (BB84 path).")
     args = ap.parse_args(argv)
+    drift_cfg = None
+    if args.drift:
+        from .drift import DriftConfig
+        if not args.time_authority:
+            ap.error("--drift needs --time-authority (the loop runs on the global timeline)")
+        try:
+            drift_cfg = DriftConfig(sigma=args.drift_sigma, omega=args.drift_omega,
+                                    pair_rate_hz=args.pair_rate_hz,
+                                    block_pairs=args.drift_block,
+                                    track_fraction=args.track_fraction,
+                                    compensate=args.compensation)
+        except ValueError as e:
+            ap.error(str(e))
     if args.memory_t1 is not None:
         # fail before any link is opened, never fall back to another memory model
         from .quantum_state_service import QuantumStateService
@@ -709,7 +738,7 @@ def main(argv=None) -> int:
             src_mac=args.src_mac, dst_mac=args.dst_mac,
             logical_clock=bool(args.time_authority),
             memory_t2=(args.memory_t2 if args.memory_t2 > 0.0 else None),
-            memory_t1=args.memory_t1)
+            memory_t1=args.memory_t1, drift=drift_cfg)
         print(json.dumps(result))
         return 0
 

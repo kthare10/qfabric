@@ -1832,8 +1832,14 @@ def run_sequence_e91(slice_obj, *, num_pairs=20000, fidelity=0.98,
                      bob_data_ip="10.10.1.2", venv=".venv-qne",
                      auth_key=None, finite_key=False,
                      classical_transport="tcp", channel_delay="auto",
-                     time_authority=True, seed=0):
+                     time_authority=True, seed=0, drift=None):
     """Run distributed E91/BBM92 entanglement-based QKD across the slice.
+
+    ``drift`` (dict, optional) turns on polarization drift on Bob's channel with a
+    compensation loop whose announcements cross the classical link: keys ``sigma``
+    (rad/sqrt(s)), ``omega`` (rad/s), ``pair_rate_hz``, ``block_pairs``,
+    ``track_fraction``, ``compensate`` (see qne_sequence.drift). Needs
+    ``time_authority=True``.
 
     Unlike BB84, entanglement has **no photon plane**: Alice hosts the shared
     quantum-state service (the entangled register), Bob measures his halves via
@@ -1901,6 +1907,20 @@ def run_sequence_e91(slice_obj, *, num_pairs=20000, fidelity=0.98,
               f"--channel-delay {channel_delay} "
               f"{'--reconcile' if reconcile else '--no-reconcile'} --port {port}")
     common += f" --seed {seed}"  # vary per repetition: runs are otherwise deterministic
+    if drift is not None:
+        if not time_authority:
+            raise ValueError("drift needs time_authority=True (the loop runs on the global timeline)")
+        unknown = set(drift) - {"sigma", "omega", "pair_rate_hz", "block_pairs",
+                                "track_fraction", "compensate"}
+        if unknown:
+            raise ValueError(f"unknown drift keys {sorted(unknown)}")
+        common += (f" --drift --drift-sigma {float(drift.get('sigma', 0.0))}"
+                   f" --drift-omega {float(drift.get('omega', 0.0))}"
+                   f" --pair-rate-hz {float(drift.get('pair_rate_hz', 100_000.0))}"
+                   f" --drift-block {int(drift.get('block_pairs', 1000))}"
+                   f" --track-fraction {float(drift.get('track_fraction', 0.2))}")
+        if not drift.get("compensate", True):
+            common += " --no-compensation"
     if time_authority:
         # global timeline: E91 never free-runs (every action waits on a receive),
         # so the shared logical clock alone is the mechanism -- no coordinator

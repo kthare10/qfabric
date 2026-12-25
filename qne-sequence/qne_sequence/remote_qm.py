@@ -81,6 +81,9 @@ class RpcChannel:
         self.clock = clock
         self.logical = clock is not None
         self._q: "queue.Queue[dict]" = queue.Queue()
+        # frames taken off the queue by recv_kind/recv_by while looking for another
+        # kind; kept in arrival order and served first to a matching receive
+        self._pending: list[dict] = []
         self.on_time_events = 0
         self.late_events = 0
         self.max_lateness_ns = 0
@@ -145,7 +148,48 @@ class RpcChannel:
             frame["_ts"] = time_ns()
         self.link.send(json.dumps(frame, separators=(",", ":")).encode("utf-8"))
 
+    def _take(self, expected: str, timeout: float) -> dict:
+        for n, frame in enumerate(self._pending):
+            if frame.get(_TAG) == expected:
+                return self._pending.pop(n)
+        while True:
+            frame = self._q.get(timeout=timeout)
+            if frame.get(_TAG) == expected:
+                return frame
+            self._pending.append(frame)
+
+    def recv_kind(self, expected: str, timeout: float = 120.0) -> dict:
+        """Receive the next frame of ``expected`` kind, setting aside frames of
+        other kinds (in order) for later receives -- for a node that interleaves
+        two message streams on one link."""
+        return self._paced(self._take(expected, timeout))["body"]
+
+    def recv_by(self, expected: str, deadline_ps: int | None,
+                timeout: float = 120.0) -> tuple[dict, int] | None:
+        """Logical mode: receive the next ``expected`` frame only if it has
+        *arrived* by ``deadline_ps`` in simulation time; return (body, arrival_ps).
+
+        A frame still in flight at the deadline is put back (the clock does not
+        move), so a node can ask "what do I know at time T" without peeking into
+        its own future. ``deadline_ps=None`` waits for the frame unconditionally.
+        """
+        if not self.logical:
+            raise RuntimeError("recv_by needs the logical clock")
+        frame = self._take(expected, timeout)
+        ts = frame.get("_ts")
+        if ts is None:                     # zero delay: frames carry no stamp, so the
+            ts = frame["body"].get("t_send_ps")   # sender may name its send time
+        arrival = int(ts) + max(self.delay_ps, 0) if ts is not None else self.clock.ps
+        if deadline_ps is not None and arrival > deadline_ps:
+            self._pending.insert(0, frame)
+            return None
+        body = self._paced(frame)["body"]
+        self.clock.advance_to(arrival)
+        return body, self.clock.ps
+
     def recv(self, expected: str, timeout: float = 120.0) -> dict:
+        if self._pending:
+            return self.recv_kind(expected, timeout)
         frame = self._paced(self._q.get(timeout=timeout))
         if frame.get(_TAG) != expected:
             raise ValueError(f"expected {expected!r}, got {frame.get(_TAG)!r}")
