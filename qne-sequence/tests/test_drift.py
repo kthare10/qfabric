@@ -215,3 +215,14 @@ def test_cli_rejects_drift_without_time_authority():
         capture_output=True, text=True,
         timeout=60)
     assert proc.returncode != 0 and "--time-authority" in proc.stderr
+
+
+def test_campaign_size_run_prints_parseable_json():
+    """100k pairs (the slice campaign size) gives a key above Python's 4300-digit
+    int<->str default; node_runner must still print its result."""
+    if not _listen_ok():
+        pytest.skip("loopback sockets are not permitted in this environment")
+    if hasattr(sys, "set_int_max_str_digits"):
+        sys.set_int_max_str_digits(0)                   # this process parses the result
+    a, b = _run(57955, ["--drift-sigma", "3.0", "--channel-delay", "0"], n=100_000)
+    assert a["key"] == b["key"] and len(str(a["key"])) > 4300

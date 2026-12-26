@@ -438,6 +438,10 @@ def run_node(role_name: str, name: str, peer: str, host: str, port: int,
 
 
 def main(argv=None) -> int:
+    # keys are reported as one integer; above ~14k bits (e.g. 100k BBM92 pairs) it exceeds
+    # Python's default 4300-digit int<->str limit and json.dumps raises
+    if hasattr(sys, "set_int_max_str_digits"):
+        sys.set_int_max_str_digits(0)
     ap = argparse.ArgumentParser(description="Run one distributed SeQUeNCe QKD node.")
     ap.add_argument("--role", required=True, choices=[*_ROLES, "repeater"])
     ap.add_argument("--protocol", choices=["bb84", "e91", "bbm92", "repeater", "dqc"],

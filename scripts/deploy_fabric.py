@@ -40,6 +40,8 @@ import re
 import sys
 import time
 import traceback
+if hasattr(sys, "set_int_max_str_digits"):
+    sys.set_int_max_str_digits(0)   # node results carry the key as one (possibly >4300-digit) integer
 from pathlib import Path
 import os
 
