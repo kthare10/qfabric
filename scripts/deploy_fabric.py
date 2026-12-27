@@ -244,7 +244,7 @@ def setup_sim_envs(slice_obj, netsquid_user=None, netsquid_pass=None,
         "sudo DEBIAN_FRONTEND=noninteractive apt-get install -y python3.12 python3.12-venv && "
         "cd ~/qfabric && (test -d .venv-seq || python3.12 -m venv .venv-seq) && "
         ".venv-seq/bin/pip install -q --upgrade pip && "
-        ".venv-seq/bin/pip install -q numpy pyyaml 'sequence==1.0.0'",
+        ".venv-seq/bin/pip install -q numpy pyyaml 'sequence==1.3.1'",
         quiet=False,
     )
 
@@ -1247,7 +1247,7 @@ def clear_classical_netem(slice_obj):
 def setup_sequence_runtime(slice_obj, venv=".venv-qne", nodes=("alice", "bob")):
     """Build the distributed-SeQUeNCe emulator runtime on the given nodes.
 
-    `qne_sequence.node_runner` needs `sequence==1.0.0` (Python 3.12) + numpy, plus
+    `qne_sequence.node_runner` needs `sequence==1.3.1` (Python 3.12) + numpy, plus
     qfabric's own `qne` package (reached via PYTHONPATH=~/qfabric). This installs a
     dedicated `.venv-qne` on each node and verifies the full import chain
     (sequence + qne + qne_sequence). Idempotent. Run once per slice (after
@@ -1259,7 +1259,7 @@ def setup_sequence_runtime(slice_obj, venv=".venv-qne", nodes=("alice", "bob")):
     print(f"\n=== Setting up SeQUeNCe-emulator runtime ({venv}) on {'+'.join(nodes)} ===")
     for name in nodes:
         node = slice_obj.get_node(name)
-        print(f"  [{name}] python3.12 venv + sequence==1.0.0 ...")
+        print(f"  [{name}] python3.12 venv + sequence==1.3.1 ...")
         node.execute(
             "sudo apt-get update -qq && "
             "sudo DEBIAN_FRONTEND=noninteractive apt-get install -y software-properties-common && "
@@ -1267,7 +1267,7 @@ def setup_sequence_runtime(slice_obj, venv=".venv-qne", nodes=("alice", "bob")):
             "sudo DEBIAN_FRONTEND=noninteractive apt-get install -y python3.12 python3.12-venv && "
             f"cd ~/qfabric && (test -d {venv} || python3.12 -m venv {venv}) && "
             f"{venv}/bin/pip install -q --upgrade pip && "
-            f"{venv}/bin/pip install -q numpy pyyaml 'sequence==1.0.0'",
+            f"{venv}/bin/pip install -q numpy pyyaml 'sequence==1.3.1'",
             quiet=False,
         )
         check, _ = node.execute(
@@ -1765,7 +1765,7 @@ def run_sequence_sim(slice_obj, *, distance_km, fidelity=0.98, attenuation=0.2,
 
     This is the discrete-event SIMULATION baseline the distributed FABRIC emulation
     (``run_sequence_bb84``) is validated against — the *same* SeQUeNCe BB84 stack,
-    but in-process with no wire. It reuses the ``.venv-qne`` (sequence 1.0.0) that
+    but in-process with no wire. It reuses the ``.venv-qne`` (sequence 1.3.1) that
     ``setup_sequence_runtime`` already built, so no NetSquid / ``setup_sim_envs`` is
     needed. Since the classical channel is lossless (ANL SeQUeNCe-team guidance),
     the meaningful cross-check is QBER-vs-distance fidelity to this simulator, not a

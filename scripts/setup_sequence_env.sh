@@ -46,7 +46,7 @@ echo "=== Creating SeQUeNCe env at ${VENV} (using ${PY312}) ==="
 "${VENV}/bin/pip" install --quiet --upgrade pip
 # numpy + pyyaml are needed by the qfabric validation modules (imported via PYTHONPATH);
 # sequence is the simulator itself.
-"${VENV}/bin/pip" install --quiet numpy pyyaml "sequence==1.0.0"
+"${VENV}/bin/pip" install --quiet numpy pyyaml "sequence==1.3.1"
 
 echo
 echo "=== Done. SeQUeNCe $(${VENV}/bin/python -c 'import sequence; print(sequence.__version__)') installed ==="

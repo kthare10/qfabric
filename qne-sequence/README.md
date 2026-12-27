@@ -8,7 +8,7 @@
 A **distributed runtime for SeQUeNCe**: real SeQUeNCe node objects running as separate
 processes on separate hosts, with SeQUeNCe's quantum and classical channels carrying
 **actual frames on the wire** instead of in-memory event scheduling. SeQUeNCe stays an
-unmodified, pinned dependency (`sequence==1.0.0`, Python 3.12).
+unmodified, pinned dependency (`sequence==1.3.1`, Python 3.12).
 
 What is real and what is modeled: the classical/herald traffic is real (raw `0x7102`
 Ethernet through the BMv2 P4 switch, or TCP for dev); photons are `0x7101` frames dropped

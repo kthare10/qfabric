@@ -107,7 +107,7 @@ under *Experiments → Projects & Slices → (project) → Request Permissions*.
 python3 -m venv .venv && source .venv/bin/activate
 pip install -e ".[dev]"            # core + tests
 pytest tests/ -v
-# distributed runtime (Python 3.12, sequence==1.0.0):
+# distributed runtime (Python 3.12, sequence==1.3.1):
 python3.12 -m venv .venv-sequence && source .venv-sequence/bin/activate
 pip install -e ".[dev,sequence]" && (cd qne-sequence && PYTHONPATH=.. pytest tests -q)
 ```
