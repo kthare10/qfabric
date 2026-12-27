@@ -56,8 +56,10 @@ class RpcChannel:
       misses are counted (``late_events`` / ``max_lateness_ns``).
     * **Logical** (``logical=True``, used with the central time authority): frames
       carry the sender's *simulation* clock and the receiver's clock jumps to
-      ``t_send + delay`` on arrival. Nothing sleeps and nothing can be late — the
-      arrival time IS the receiver's clock, exactly as in a sequential simulator.
+      ``t_send + delay`` on arrival. Nothing sleeps. A frame whose modeled arrival
+      is already behind the receiver's clock (the receiver executed past it) is
+      counted late (``late_events`` / ``max_lateness_ps``) rather than silently
+      absorbed, so the certificate can fail.
       This is sound here because the post-processing phase is a strict
       request/response ping-pong: the waiting side executes nothing until the
       message lands, so the message order is the schedule. Local computation is
@@ -87,6 +89,7 @@ class RpcChannel:
         self.on_time_events = 0
         self.late_events = 0
         self.max_lateness_ns = 0
+        self.max_lateness_ps = 0           # logical mode: exact, in simulation ps
         # Taking over a link from the protocol Listener: the peer's first PARITY_REQ
         # can arrive before this point. `handoff.hand_over` delivers what the Listener
         # stashed and makes it forward anything later, atomically against the RX
@@ -110,14 +113,25 @@ class RpcChannel:
     def _on_frame(self, payload: bytes) -> None:
         self._q.put(json.loads(payload.decode("utf-8")))
 
-    def _paced(self, frame: dict) -> dict:
+    def _paced(self, frame: dict, buffered: bool = False) -> dict:
         ts = frame.get("_ts")
         if self.logical:
             if ts is None or self.delay_ps <= 0:
                 return frame
-            # the arrival time IS the local clock: advance to it, never late
-            self.clock.advance_to(int(ts) + self.delay_ps)
-            self.on_time_events += 1
+            due = int(ts) + self.delay_ps
+            lateness_ps = self.clock.ps - due
+            if lateness_ps > 0 and not buffered:
+                # this node already executed past the frame's modeled arrival: the
+                # distributed run did NOT follow the sequential schedule -- record it
+                self.late_events += 1
+                self.max_lateness_ps = max(self.max_lateness_ps, lateness_ps)
+                self.max_lateness_ns = max(self.max_lateness_ns, -(-lateness_ps // 1000))
+            else:
+                # on time: the clock jumps to the arrival. A `buffered` frame
+                # (recv_by) arrived by the receiver's query time and waited in its
+                # inbox, which is the modeled behavior, not a schedule violation.
+                self.on_time_events += 1
+                self.clock.advance_to(due)
             return frame
         if ts is None or self.delay_ns <= 0:
             return frame
@@ -183,7 +197,7 @@ class RpcChannel:
         if deadline_ps is not None and arrival > deadline_ps:
             self._pending.insert(0, frame)
             return None
-        body = self._paced(frame)["body"]
+        body = self._paced(frame, buffered=True)["body"]
         self.clock.advance_to(arrival)
         return body, self.clock.ps
 

@@ -75,6 +75,10 @@ def test_two_node_decoy_bb84():
     assert d["e1_upper"] < 0.15
     assert d["secure_key_rate"] > 0.0
     assert d["decoy_key_bits"] > 0
+    # the GLLP rate is per SIGNAL pulse: the budget scales with signal pulses sent,
+    # not with all pulses (decoy/vacuum carry no key); 2026-12-27 review finding
+    assert d["decoy_key_bits"] == int(d["secure_key_rate"] * d["sent"]["signal"])
+    assert d["sent"]["signal"] < sum(d["sent"].values())
 
     # the signal-pulse key still reconciles to an identical secret
     assert ra["reconciled"] and rb["reconciled"]

@@ -526,8 +526,10 @@ class DistributedBB84(BB84):
                     "Y1_lower": res["Y1_lower"], "e1_upper": res["e1_upper"],
                     "Q1": res["Q1"], "Y0": res["Y0"],
                     "secure_key_rate": res["secure_key_rate"],
-                    # per-pulse GLLP rate x pulses sent = decoy-secure key budget
-                    "decoy_key_bits": int(res["secure_key_rate"] * self._num_pulses),
+                    # GLLP rate is per SIGNAL pulse (q * Q_mu * ...), so the budget
+                    # scales with signal pulses sent, not with all pulses (decoy and
+                    # vacuum pulses carry no key)
+                    "decoy_key_bits": int(res["secure_key_rate"] * sent[0]),
                 }
                 self.metrics["decoy"] = decoy_summary
 

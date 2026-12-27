@@ -127,6 +127,32 @@ def test_recv_by_uses_named_send_time_at_zero_delay():
     assert arr == 7_000 and rb.clock.ps == 7_000
 
 
+def test_logical_frame_behind_the_receiver_clock_is_counted_late():
+    """A frame whose modeled arrival is already behind the receiver's clock means
+    the receiver executed past it: the certificate must record it, not absorb it."""
+    ra, rb = _pair(delay_ps=10)
+    rb.clock.advance_to(100)
+    ra.send("PING", {})                                # _ts = 0, due at 10
+    rb.recv("PING")
+    assert rb.late_events == 1 and rb.on_time_events == 0
+    assert rb.max_lateness_ps == 90 and rb.max_lateness_ns == 1
+    assert rb.clock.ps == 100                          # never moves backward
+    ra.clock.advance_to(200)
+    ra.send("PING", {})                                # due at 210, on time
+    rb.recv("PING")
+    assert rb.on_time_events == 1 and rb.late_events == 1 and rb.clock.ps == 210
+
+
+def test_recv_by_buffered_frame_is_not_late():
+    """recv_by reads a frame that arrived by the query time and waited in the
+    inbox; that is the modeled behavior, not a schedule violation."""
+    ra, rb = _pair(delay_ps=5_000)
+    ra.send("TRACK", {"k": 0})                         # arrives at 5_000
+    rb.clock.advance_to(20_000)                        # receiver polls later
+    body, _ = rb.recv_by("TRACK", 20_000)
+    assert body == {"k": 0} and rb.late_events == 0 and rb.on_time_events == 1
+
+
 # ------------------------------------------------------------- real processes
 
 def _listen_ok() -> bool:
