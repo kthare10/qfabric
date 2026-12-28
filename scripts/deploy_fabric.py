@@ -368,7 +368,7 @@ def run_all_scenarios_on_fabric(slice_obj, scenarios_dir="validation/scenarios",
     import yaml
     from pathlib import Path as _Path
     from dataclasses import replace
-    from validation.scenario import ValidationResult, ValidationScenario
+    from validation.scenario import ValidationScenario
     from validation.compare import load_fabric_result
 
     results_dir = PROJECT_DIR / "results"

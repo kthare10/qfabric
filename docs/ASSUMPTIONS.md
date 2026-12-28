@@ -139,7 +139,7 @@ frames were actually checked; on the slice run above that is 374 of 374, i.e. th
 run. Two mechanisms enforce the same contract: the protocol timeline phase is paced by
 LBTS grants, and the post-processing (Cascade + PA) phase — a strict request/response
 ping-pong, where the message order *is* the schedule — is paced on a **logical clock**,
-the receiver's clock jumping to `t_send + delay` on arrival. Local computation is
+the receiver's clock jumping to `t_send + delay` on arrival. Zero lateness is by construction only for LBTS grants. On the logical clock, a frame whose `t_send + delay` is already behind the receiver's clock means the receiver executed past it, and it is counted in `late_events` / `max_lateness_ps` (the clock never moves backward). Frames that `recv_by` reads from the inbox after they arrived are on time. Local computation is
 modelled as instantaneous in both, as the timeline already models its handlers, so a
 Cascade of N round trips costs `N·2·delay` of simulation time, reported as
 `postprocess_sim_ps`: reconciliation latency as a modeled quantity rather than a

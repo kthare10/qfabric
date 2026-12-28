@@ -521,7 +521,7 @@ and testable.
 | **Clock skew reorders cross-host events** | Stretch `time_scale` above clock error; PTP/PPS where available; add a small receiver-side `lookahead` slack so a slightly-late message still schedules in the future, not the past (`assert time <= event.time` in `Timeline.run()` would otherwise fire). |
 | **Real net delay > modeled fiber delay** | Effective delay = `max(modeled, real)`; report both. This *is* the experiment for the WAN-effects study. |
 | **`another` reads/writes remote protocol state** (§8.1) | Confirmed real, not hypothetical: ~10 BB84 + ~6 Cascade sites incl. reading the peer's secret key (BB84.py:398). Fix = `DistributedBB84/Cascade` message-converting subclasses + `GuardedRemoteStub` runtime gate. Highest-priority work in Phase A. |
-| **Message codec drift vs SeQUeNCe version** | Registry codec pinned to `sequence==1.0.0` (already pinned in qfabric `pyproject.toml`); contract test per msg type. |
+| **Message codec drift vs SeQUeNCe version** | Registry codec pinned to `sequence==1.3.1` (already pinned in qfabric `pyproject.toml`); contract test per msg type. |
 | **Determinism lost** | Real-time + real net = non-reproducible bit-for-bit (already true across QFabric's P4/Python RNGs). Keep seeded *logical* RNGs per node; report distributions, not single runs. |
 | **Quantum State Service = centralization** | Only for entanglement runs; classical path stays on the WAN. Document as bookkeeping, not transport. Shard later. |
 | **TCP head-of-line / reconnect** | Persistent connections with backoff (reuse `qne/channel.py` retry logic); sequence numbers already in the photon frame for the data path. |
@@ -560,4 +560,4 @@ qne-sequence/
 
 Reuses unchanged: `qne/photon.py`, `qne/channel.py` (framing), `qne/detector.py`,
 `p4/bmv2/*`, `scripts/deploy_fabric.py`. SeQUeNCe stays a pinned dependency
-(`sequence==1.0.0`, Python 3.12 env per `scripts/setup_sequence_env.sh`) — **no fork**.
+(`sequence==1.3.1`, Python 3.12 env per `scripts/setup_sequence_env.sh`) — **no fork**.
