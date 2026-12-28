@@ -70,7 +70,8 @@ def get_fablib():
 
 
 def create_slice(fablib, slice_name: str, site_alice: str, site_bob: str, site_switch: str,
-                 num_station_vms: int = 0, site_stations: str | None = None):
+                 num_station_vms: int = 0, site_stations: str | None = None,
+                 chain_l2: bool = False):
     """Provision a 3-node FABRIC slice with L2 networks.
 
     Default topology is SINGLE-SITE (all three nodes on one site): a photon
@@ -85,6 +86,10 @@ def create_slice(fablib, slice_name: str, site_alice: str, site_bob: str, site_s
     L2 segment (``net_switch_stations``) to a third switch NIC, so each station of
     a K-station chain is its own host and every herald crosses a real link (see
     setup_station_vms / run_sequence_repeater(station_vms=True)).
+
+    ``chain_l2`` (with ``num_station_vms``) also adds one NIC pair per chain link
+    so the chain's classical traffic can cross the P4 switch (see
+    add_chain_links / run_sequence_repeater(classical_transport='l2')).
     """
     print(f"\n=== Creating slice '{slice_name}' ===")
     print(f"  Alice:  {site_alice}")
@@ -147,6 +152,8 @@ def create_slice(fablib, slice_name: str, site_alice: str, site_bob: str, site_s
                 model="NIC_Basic", name=f"station{i}_nic").get_interfaces()[0])
         slice_obj.add_l2network(name="net_switch_stations", interfaces=station_ifaces)
         print(f"  Stations: {num_station_vms} VM(s) on net_switch_stations")
+        if chain_l2:
+            _add_chain_link_nics(slice_obj, num_station_vms)
 
     print("Submitting slice...")
     slice_obj.submit()
@@ -156,6 +163,165 @@ def create_slice(fablib, slice_name: str, site_alice: str, site_bob: str, site_s
     print("\n=== Slice ready ===")
     slice_obj.show()
     return slice_obj
+
+
+# ---------------------------------------------------------------------------
+# Repeater chains through the P4 switch (raw-L2 0x7102 on every chain link)
+#
+# The switch forwards classical frames by INGRESS PORT, and a raw 0x7102 endpoint
+# accepts every classical frame on its interface, so each chain link gets its own
+# pair of point-to-point segments through the switch:
+#
+#   ar<i> (alice<->station i):  alice --net_ar<i>_a-- switch --net_ar<i>_s-- station i
+#   rb<i> (station i->bob):     station i --net_rb<i>_s-- switch --net_rb<i>_b-- bob
+#
+# BMv2 ports: 0 = alice (net_alice_switch), 1 = bob (net_switch_bob), then four
+# per station: ar<i> alice side, ar<i> station side, rb<i> station side, rb<i>
+# bob side (2 + 4(i-1) + 0..3). The alice<->bob link reuses ports 0/1.
+# ---------------------------------------------------------------------------
+
+def _chain_segments(i: int) -> list[tuple[str, str, str, str]]:
+    """(network, host node, host NIC name, switch NIC name) for station i's links."""
+    return [
+        (f"net_ar{i}_a", "alice", f"alice_ar{i}", f"sw_ar{i}_a"),
+        (f"net_ar{i}_s", f"station{i}", "ar_nic", f"sw_ar{i}_s"),
+        (f"net_rb{i}_s", f"station{i}", "rb_nic", f"sw_rb{i}_s"),
+        (f"net_rb{i}_b", "bob", f"bob_rb{i}", f"sw_rb{i}_b"),
+    ]
+
+
+def _add_chain_link_nics(slice_obj, num_stations: int, *, nics: bool = True,
+                         nets: bool = True) -> int:
+    """Add the per-link NICs and/or L2 segments for stations 1..K.
+
+    Returns how many items were added. On a new slice both go in one submit;
+    on a slice MODIFY the orchestrator closes a network whose NICs are created
+    in the same modify ("unexpected ticket failure ... get_node_map",
+    2026-12-28), so add_chain_links submits the NICs first, then the networks.
+    """
+    try:
+        have = {n.get_name() for n in slice_obj.get_network_services()}
+    except (TypeError, AttributeError):
+        have = set()
+    switch = slice_obj.get_node("switch")
+
+    def nic(node, name):
+        try:
+            comp = node.get_component(name=name)
+        except Exception:
+            comp = None
+        if comp is None:
+            if not nics:
+                raise RuntimeError(f"{node.get_name()} has no NIC {name}; add the NICs first")
+            comp = node.add_component(model="NIC_Basic", name=name)
+            nic.added += 1
+        return comp.get_interfaces()[0]
+    nic.added = 0
+
+    added_nets = 0
+    for i in range(1, num_stations + 1):
+        for net, host, host_nic, sw_nic in _chain_segments(i):
+            if net in have:
+                continue
+            h = nic(slice_obj.get_node(host), host_nic)
+            sw = nic(switch, sw_nic)
+            if nets:
+                slice_obj.add_l2network(name=net, interfaces=[h, sw])
+                added_nets += 1
+    return nic.added + added_nets
+
+
+def add_chain_links(fablib, slice_obj, num_stations: int):
+    """Modify a running slice to add the chain's per-link NICs (idempotent).
+
+    Needs the station VMs (create_slice(num_station_vms=K)). Two modifies: the
+    NICs, then the networks over them (see _add_chain_link_nics). Returns the
+    refreshed slice; existing nodes, NICs and networks are left as they are.
+    """
+    name = slice_obj.get_name()
+    if chain_num_stations(slice_obj) >= num_stations:
+        print(f"  chain links for {num_stations} station(s) already present")
+        return slice_obj
+    for phase, kw in (("NICs", {"nets": False}), ("networks", {"nics": False})):
+        if not _add_chain_link_nics(slice_obj, num_stations, **kw):
+            continue
+        print(f"\n=== Adding chain-link {phase} to '{name}' (slice modify) ===")
+        slice_obj.submit()
+        slice_obj = fablib.get_slice(name=name)
+    slice_obj.wait_ssh(progress=True)
+    have = chain_num_stations(slice_obj)
+    if have < num_stations:
+        raise RuntimeError(f"slice modify left chain links for {have}/{num_stations} "
+                           "station(s); check the network slivers' notices")
+    return slice_obj
+
+
+def chain_num_stations(slice_obj) -> int:
+    """How many stations have their per-link segments on this slice (0 = none)."""
+    try:
+        nets = {n.get_name() for n in slice_obj.get_network_services()}
+    except (TypeError, AttributeError):     # a slice stub without a network list
+        return 0
+    k = 0
+    while all(seg[0] in nets for seg in _chain_segments(k + 1)):
+        k += 1
+    return k
+
+
+def chain_link_plan(slice_obj, num_stations: int | None = None) -> dict:
+    """Switch ports and per-node l2_links maps for the chain's 0x7102 links.
+
+    Returns ``{"switch_ports": [(port, iface)], "pairs": [(in_port, out_port,
+    out_sw_mac, out_host_mac)], "nodes": {node: {link: {iface, src_mac,
+    dst_mac}}}}``; ``pairs`` lists both directions of every chain link and
+    ``nodes`` is what node_runner's ``--l2-links`` takes.
+    """
+    k = chain_num_stations(slice_obj) if num_stations is None else num_stations
+    switch = slice_obj.get_node("switch")
+    nodes: dict[str, dict] = {"alice": {}, "bob": {}}
+    ports, pairs = [], []
+
+    def side(net, host):
+        node = slice_obj.get_node(host)
+        h = node.get_interface(network_name=net)
+        sw = switch.get_interface(network_name=net)
+        return {"host": host, "iface": h.get_device_name(), "mac": h.get_mac(),
+                "sw_iface": sw.get_device_name(), "sw_mac": sw.get_mac()}
+
+    def endpoint(seg):
+        return {"iface": seg["iface"], "src_mac": seg["mac"], "dst_mac": seg["sw_mac"]}
+
+    # the alice<->bob link (ports 0/1, already in configure_switch's tables)
+    a0, b0 = side("net_alice_switch", "alice"), side("net_switch_bob", "bob")
+    nodes["alice"]["ab"], nodes["bob"]["ab"] = endpoint(a0), endpoint(b0)
+    for i in range(1, k + 1):
+        segs = [side(net, host) for net, host, _, _ in _chain_segments(i)]
+        base = 2 + 4 * (i - 1)
+        for off, seg in enumerate(segs):
+            ports.append((base + off, seg["sw_iface"]))
+        st = nodes.setdefault(f"station{i}", {})
+        nodes["alice"][f"ar{i}"], st["ar"] = endpoint(segs[0]), endpoint(segs[1])
+        st["rb"], nodes["bob"][f"rb{i}"] = endpoint(segs[2]), endpoint(segs[3])
+        for x, y in ((0, 1), (2, 3)):           # each link: both directions
+            pairs.append((base + x, base + y, segs[y]["sw_mac"], segs[y]["mac"]))
+            pairs.append((base + y, base + x, segs[x]["sw_mac"], segs[x]["mac"]))
+    return {"num_stations": k, "switch_ports": ports, "pairs": pairs, "nodes": nodes}
+
+
+def setup_chain_links(slice_obj, num_stations: int | None = None) -> dict:
+    """Bring the chain-link interfaces up on every host and the switch."""
+    plan = chain_link_plan(slice_obj, num_stations)
+    by_node: dict[str, list[str]] = {}
+    for node, links in plan["nodes"].items():
+        by_node.setdefault(node, []).extend(spec["iface"] for spec in links.values())
+    by_node.setdefault("switch", []).extend(iface for _, iface in plan["switch_ports"])
+    for node, ifaces in by_node.items():
+        cmd = "; ".join(f"sudo ip link set {i} up; sudo ip link set {i} promisc on"
+                        for i in sorted(set(ifaces)))
+        slice_obj.get_node(node).execute(cmd, quiet=True)
+    print(f"  chain links up: {plan['num_stations']} station(s), "
+          f"{len(plan['switch_ports'])} extra switch ports")
+    return plan
 
 
 def upload_project(slice_obj):
@@ -631,6 +797,15 @@ def configure_switch(slice_obj, threshold: int):
     print(f"  Switch Alice-side MAC: {sw_alice_mac}")
     print(f"  Switch Bob-side MAC:   {sw_bob_mac}")
 
+    # Repeater-chain links (add_chain_links): extra point-to-point ports, so the
+    # chain's 0x7102 traffic crosses BMv2 too. Empty on a plain 3-node slice.
+    chain = chain_link_plan(slice_obj) if chain_num_stations(slice_obj) else None
+    extra_ifaces = "".join(f" --interface {port}@{iface}"
+                           for port, iface in (chain["switch_ports"] if chain else []))
+    if chain:
+        print(f"  Chain links: {chain['num_stations']} station(s), "
+              f"{len(chain['switch_ports'])} extra BMv2 ports")
+
     home_out, _ = switch.execute("echo $HOME", quiet=True)
     home = home_out.strip()
     json_rel = "p4/bmv2/quantum_channel.json"
@@ -646,6 +821,14 @@ def configure_switch(slice_obj, threshold: int):
             f"cd {home}/qfabric && (test ! -f {json_rel} || "
             f"[ -n \"$(find p4/bmv2 -name '*.p4' -newer {json_rel} 2>/dev/null)\" ]) "
             "&& echo STALE || echo FRESH", quiet=True)
+        if "STALE" not in stale and chain:
+            # a container started before the chain links were added lacks their
+            # ports; restart it with the full interface set
+            running, _ = switch.execute(
+                "sudo docker exec bmv2 pgrep -a simple_switch 2>/dev/null || true", quiet=True)
+            if any(f"{port}@{iface}" not in running for port, iface in chain["switch_ports"]):
+                stale = "STALE"
+                print("  Running BMv2 lacks the chain-link ports; restarting it")
         if "STALE" in stale:
             found, _ = switch.execute(
                 "sudo docker inspect -f '{{.Config.Image}}' bmv2 2>/dev/null || true", quiet=True)
@@ -684,7 +867,7 @@ def configure_switch(slice_obj, threshold: int):
             "sudo docker rm -f bmv2 2>/dev/null; "
             f"sudo docker run -d --name bmv2 --privileged --network host "
             f"-v {home}/qfabric:/work {image} "
-            f"simple_switch --interface 0@{iface_alice} --interface 1@{iface_bob} "
+            f"simple_switch --interface 0@{iface_alice} --interface 1@{iface_bob}{extra_ifaces} "
             f"--log-level warn /work/{json_rel}",
             quiet=True,
         )
@@ -719,7 +902,7 @@ def configure_switch(slice_obj, threshold: int):
         ss_path = ss_path_out.strip() or "/usr/local/bin/simple_switch"
         switch.execute(
             f"sudo systemd-run --unit=bmv2 --remain-after-exit {ss_path} "
-            f"--interface 0@{iface_alice} --interface 1@{iface_bob} "
+            f"--interface 0@{iface_alice} --interface 1@{iface_bob}{extra_ifaces} "
             f"--log-level warn {home}/qfabric/{json_rel}",
             quiet=True,
         )
@@ -741,6 +924,23 @@ def configure_switch(slice_obj, threshold: int):
         f"table_add classical_channel_params classical_forward 1 => 0 {sw_alice_mac_hex} {alice_mac_hex}",
     ):
         switch.execute(f'echo "{cmd}" | {cli} --thrift-port 9090', quiet=True)
+    if chain:
+        # one classical_forward entry per direction of every chain link (ingress
+        # port -> its peer port, MACs rewritten to the egress segment's). On a
+        # reused container table_add rejects an existing key; the entries depend
+        # only on the slice's NICs, so an existing one is already correct.
+        cmds = "\n".join(
+            f"table_add classical_channel_params classical_forward {i} => {o} "
+            f"0x{sw_mac.replace(':', '')} 0x{host_mac.replace(':', '')}"
+            for i, o, sw_mac, host_mac in chain["pairs"])
+        switch.execute(f'printf "{cmds}\\n" | {cli} --thrift-port 9090', quiet=True)
+        dump, _ = switch.execute(
+            f'echo "table_dump classical_channel_params" | {cli} --thrift-port 9090', quiet=True)
+        n_entries = dump.count("classical_forward")
+        if n_entries < 2 + len(chain["pairs"]):
+            raise RuntimeError(
+                f"configure_switch: expected {2 + len(chain['pairs'])} classical "
+                f"entries, table has {n_entries}.\n{dump}")
 
     # execute() swallows CLI errors. On a reused container the photon entry already
     # exists and its table_add is rejected, which would leave the OLD threshold in
@@ -2137,7 +2337,7 @@ def run_sequence_repeater(slice_obj, *, num_pairs=20000, fidelity=0.95,
                           apply_correction=True, num_stations=1,
                           channel_delay="auto", time_authority=True,
                           station_vms=False, memory_t2=None, memory_t1=None,
-                          seed_base=0):
+                          seed_base=0, classical_transport="tcp"):
     """Run the entanglement-swapping repeater chain across the slice.
 
     The repeater STATION(s) run on the switch node, physically between the
@@ -2166,18 +2366,47 @@ def run_sequence_repeater(slice_obj, *, num_pairs=20000, fidelity=0.95,
     logical clock the schedule is deterministic, so repetitions of one point must
     use different ``seed_base`` values to draw independent samples.
 
+    ``classical_transport='l2'`` sends every chain link as raw 0x7102 frames
+    through the BMv2 P4 switch instead of TCP over the kernel bridge. It needs
+    ``station_vms=True`` and the per-link NICs from add_chain_links, and it
+    (re)starts BMv2 with the chain ports (configure_switch), so do not run
+    setup_repeater_bridge first.
+
     Returns (alice_result, bob_result, repeater_results) — the last is a list
     with one entry per station.
     """
     import json as _json
+    import shlex as _shlex
+
+    if classical_transport not in ("tcp", "l2"):
+        raise ValueError(f"classical_transport must be 'tcp' or 'l2', not {classical_transport!r}")
+    l2_maps = None
+    if classical_transport == "l2":
+        if not station_vms:
+            raise ValueError("classical_transport='l2' needs station_vms=True "
+                             "(each station link has its own NIC pair)")
+        have = chain_num_stations(slice_obj)
+        if have < num_stations:
+            raise ValueError(f"slice has chain links for {have} station(s), need "
+                             f"{num_stations}: run add_chain_links(fablib, slice, "
+                             f"{num_stations}) first")
+        configure_switch(slice_obj, 0)          # BMv2 with every chain port + entry
+        l2_maps = setup_chain_links(slice_obj, num_stations)["nodes"]
+
+    def _l2_arg(node: str) -> str:
+        if l2_maps is None:
+            return ""
+        return f"--classical-transport l2 --l2-links {_shlex.quote(_json.dumps(l2_maps[node]))} "
 
     alice = slice_obj.get_node("alice")
     bob = slice_obj.get_node("bob")
     switch = slice_obj.get_node("switch")
     port_ar, port_rb = port + 1, port + 2
 
+    where = "station VMs" if station_vms else "switch node"
+    via = "0x7102 through BMv2" if l2_maps is not None else "TCP"
     print(f"\n=== Running distributed repeater chain ({chain_mode}, "
-          f"{num_stations} station(s) on switch node) ===")
+          f"{num_stations} station(s) on {where}, classical {via}) ===")
     print(f"  links: alice->{station_ip}:{port_ar}.. (BSM), "
           f"station(s)->{bob_data_ip}:{port_rb}.. (heralds), "
           f"alice->{bob_data_ip}:{port} (QKD tail)")
@@ -2220,20 +2449,21 @@ def run_sequence_repeater(slice_obj, *, num_pairs=20000, fidelity=0.95,
         common += f" --auth-key {auth_key}"
     if finite_key:
         common += " --finite-key"
-    # no raw sockets / no root needed — the chain uses only the TCP links
-    runner = (f"cd ~/qfabric/qne-sequence && env PYTHONPATH=$HOME/qfabric "
+    # TCP needs no root; raw 0x7102 sockets (AF_PACKET) do
+    sudo = "sudo " if l2_maps is not None else ""
+    runner = (f"cd ~/qfabric/qne-sequence && {sudo}env PYTHONPATH=$HOME/qfabric "
               f"$HOME/qfabric/{venv}/bin/python -m qne_sequence.node_runner")
 
     print("  Starting Bob (listens for alice + stations)...")
     bob_thread = bob.execute_thread(
         f"{runner} --role bob --name bob --host 0.0.0.0 --seed {2 + 100 * seed_base} "
-        f"{common} 2>&1 | tee /tmp/rep_bob.log")
+        f"{_l2_arg('bob')}{common} 2>&1 | tee /tmp/rep_bob.log")
     time.sleep(8)
 
     def _station_cmd(i):
         return (f"{runner} --role repeater --name station{i} --station-index {i} "
                 f"--host 0.0.0.0 --seed {2 + i + 100 * seed_base} --bob-host {bob_data_ip} "
-                f"{common} > /tmp/rep_station{i}.log 2>&1")
+                f"{_l2_arg(f'station{i}')}{common} > /tmp/rep_station{i}.log 2>&1")
 
     if station_vms:
         print(f"  Starting {num_stations} repeater station(s), one per station VM...")
@@ -2250,7 +2480,7 @@ def run_sequence_repeater(slice_obj, *, num_pairs=20000, fidelity=0.95,
         f"{runner} --role alice --name alice --seed {1 + 100 * seed_base} "
         f"--host {bob_data_ip} --bob-host {bob_data_ip} "
         f"--repeater-host {station_ips[0]} --repeater-hosts {','.join(station_ips)} "
-        f"{common} 2>&1 | tee /tmp/rep_alice.log")
+        f"{_l2_arg('alice')}{common} 2>&1 | tee /tmp/rep_alice.log")
 
     print("  Waiting for the chain to complete...")
     a_out = alice_thread.result()

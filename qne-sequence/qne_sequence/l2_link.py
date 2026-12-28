@@ -42,6 +42,12 @@ ETHERTYPE_CLASSICAL = 0x7102
 _DEFAULT_FRAGMENT_SIZE = 1400
 _DEFAULT_ACK_TIMEOUT = 0.02
 _DEFAULT_MAX_RETRIES = 50
+# The ACK wait doubles after every unacknowledged round, up to this cap. A fixed
+# 20 ms wait gave a message only ~1 s in total: enough on an idle link, but a
+# ~100-fragment burst through the software BMv2 switch, with a second chain
+# station bursting at the same time, could miss it and kill the run. With the
+# cap, 50 rounds span ~45 s, and an idle link still retries after 20 ms.
+_MAX_ACK_WAIT = 1.0
 _HEADER = struct.Struct("!2sBBQHHI")  # magic,ver,type,seq,frag_index,frag_count,payload_len
 _MAGIC = b"QL"
 # v2 added the uint32 payload-length field to _HEADER (strips Ethernet min-frame
@@ -265,10 +271,30 @@ class ReliableLink:
         self._deliveries: queue.Queue[bytes | object] = queue.Queue()
         self._acked: set[tuple[int, int]] = set()
         self._error: BaseException | None = None
+        self._listen_addr: tuple[str, int] = ("", 0)
+        self._accept_timeout = 30.0
 
     def serve(self, host: str, port: int, timeout: float = 30.0) -> None:
+        self.listen(host, port, timeout)
+        self.accept_conn()
+
+    def listen(self, host: str, port: int, timeout: float = 30.0) -> None:
+        """Open the endpoint as the server side without waiting for the peer.
+
+        Mirrors :meth:`listener.Link.listen`: a node with several inbound links
+        (Bob in a repeater chain) opens all of them first, so a peer's HELLO is
+        answered by the IO thread even while this node is still blocked in
+        :meth:`accept_conn` on a different link.
+        """
         self._server = True
+        self._accept_timeout = timeout
+        self._listen_addr = (host, port)
         self._open(host, port)
+
+    def accept_conn(self) -> None:
+        """Block until the peer's HELLO arrives (after :meth:`listen`)."""
+        host, port = self._listen_addr
+        timeout = self._accept_timeout
         deadline = monotonic() + timeout
         timed_out = False
         with self._handshake_cv:
@@ -376,6 +402,7 @@ class ReliableLink:
             if frag_count > 65535:
                 raise ValueError("message requires too many fragments")
             pending = set(range(frag_count))
+            wait = self._ack_timeout
             for _ in range(self._max_retries):
                 for frag_index in sorted(pending):
                     self._backend.send(
@@ -387,7 +414,8 @@ class ReliableLink:
                             payload=fragments[frag_index],
                         )
                     )
-                deadline = monotonic() + self._ack_timeout
+                deadline = monotonic() + wait
+                wait = min(2 * wait, max(_MAX_ACK_WAIT, self._ack_timeout))
                 with self._ack_cv:
                     while pending and self._running:
                         pending = {

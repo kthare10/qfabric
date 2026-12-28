@@ -82,7 +82,8 @@ def run_repeater_node(role: int, name: str, host: str, *, port_ab: int,
                       channel_delay: int = 0,
                       logical_clock: bool = False,
                       memory_t2: float | None = None,
-                      memory_t1: float | None = None) -> dict:
+                      memory_t1: float | None = None,
+                      l2_links: dict[str, dict] | None = None) -> dict:
     """Run one node of the N-process repeater chain; return its result dict.
 
     Start order (listeners first): bob, stations, alice — though ``Link.connect``
@@ -95,6 +96,16 @@ def run_repeater_node(role: int, name: str, host: str, *, port_ab: int,
     listener is reached (one entry per station, alice-side); both default to
     ``host`` (right on loopback). ``port_ar``/``port_rb`` override the derived
     ports only for the single-station chain (kept for compatibility).
+
+    ``l2_links`` switches every chain link from TCP to the raw-L2 0x7102
+    transport (:class:`l2_link.ReliableLink`), so the chain's classical traffic
+    crosses the P4 switch like BB84 and E91. Keys name this node's links --
+    ``ab`` (alice<->bob), ``ar{i}`` (alice<->station i) and ``rb{i}``
+    (station i->bob); a station uses ``ar`` and ``rb`` for its own two -- and
+    each value is ``{"iface", "src_mac", "dst_mac"}`` or, in tests,
+    ``{"backend": <DatagramEndpoint>}``. Each link needs its own interface: a
+    raw 0x7102 endpoint accepts every classical frame on its interface, and
+    the switch forwards by ingress port, so links never share one.
     """
     if mode not in _MODES:
         raise ValueError(f"unknown mode {mode!r} (use 'bbm92' or 'e91')")
@@ -142,6 +153,20 @@ def run_repeater_node(role: int, name: str, host: str, *, port_ab: int,
         rpcs.append(rpc)
         return rpc
 
+    def _link(key: str):
+        """A fresh link for ``key``: TCP by default, raw-L2 0x7102 with l2_links."""
+        if l2_links is None:
+            return Link(auth_key=auth_key)
+        from .l2_link import ReliableLink
+        if key not in l2_links:
+            raise ValueError(f"l2_links has no entry for link {key!r} "
+                             f"(have {sorted(l2_links)})")
+        spec = l2_links[key]
+        if "backend" in spec:
+            return ReliableLink(auth_key=auth_key, backend=spec["backend"])
+        return ReliableLink(auth_key=auth_key, interface=spec["iface"],
+                            src_mac=spec["src_mac"], dst_mac=spec["dst_mac"])
+
     try:
         if role == ROLES["bob"]:
             # Open EVERY inbound port before blocking on the first accept. Bob used
@@ -149,11 +174,11 @@ def run_repeater_node(role: int, name: str, host: str, *, port_ab: int,
             # station connecting in between got ECONNREFUSED, burned its retry
             # budget and died -- after which Alice hung forever in the station's
             # clock handshake. Binding up front removes that race entirely.
-            ab = Link(auth_key=auth_key)
+            ab = _link("ab")
             ab.listen(host, port_ab, timeout=_SERVE_TIMEOUT)
             station_links = []
             for i in range(1, num_stations + 1):
-                rb = Link(auth_key=auth_key)
+                rb = _link(f"rb{i}")
                 rb.listen(host, _port_rb(i), timeout=_SERVE_TIMEOUT)
                 station_links.append(rb)
             links = [ab, *station_links]
@@ -170,11 +195,11 @@ def run_repeater_node(role: int, name: str, host: str, *, port_ab: int,
                               sample_fraction, seed, do_reconcile,
                               cascade_passes, fk_eps, apply_correction)
         elif role == ROLES["repeater"]:
-            ar = Link(auth_key=auth_key)
+            ar = _link("ar")
             ar.listen(host, _port_ar(station_index), timeout=_SERVE_TIMEOUT)
             ar.accept_conn()
             rpc_a = _paced_rpc(ar, serving=True)
-            rb = Link(auth_key=auth_key)
+            rb = _link("rb")
             rb.connect(bob_host, _port_rb(station_index))
             rpc_b = _paced_rpc(rb, serving=False)
             links = [ar, rb]
@@ -184,12 +209,12 @@ def run_repeater_node(role: int, name: str, host: str, *, port_ab: int,
         else:                                       # alice — register authority
             rpc_stations = []
             for i in range(1, num_stations + 1):
-                ar = Link(auth_key=auth_key)
+                ar = _link(f"ar{i}")
                 ar.connect(repeater_hosts[i - 1], _port_ar(i))
                 rpc_stations.append(_paced_rpc(ar, serving=False))
                 ar.start_rx()
                 links.append(ar)
-            ab = Link(auth_key=auth_key)
+            ab = _link("ab")
             ab.connect(bob_host, port_ab)
             rpc_b = _paced_rpc(ab, serving=False)
             ab.start_rx()
@@ -215,6 +240,7 @@ def run_repeater_node(role: int, name: str, host: str, *, port_ab: int,
         "timeline": ("logical" if logical_clock else "wall-clock"),
         "sim_elapsed_ps": (clock.elapsed_ps if clock is not None else 0),
         "quantum_transport": "entangled-state-service",
+        "classical_transport": ("l2" if l2_links is not None else "tcp"),
         "tx_frames": sum(lk.tx_count for lk in links),
         "rx_frames": sum(lk.rx_count for lk in links),
         "authenticated": auth_key is not None,

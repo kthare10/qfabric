@@ -619,6 +619,11 @@ def main(argv=None) -> int:
                          "through the same P4 switch with a reliable-datagram shim "
                          "(seq/ack/resend/dedup + fragmentation). Pairs with "
                          "--quantum-transport raw. AF_PACKET (Linux/slice) only.")
+    ap.add_argument("--l2-links", default=None,
+                    help="repeater protocol with --classical-transport l2: JSON map "
+                         "from this node's link names (ab, ar<i>, rb<i>; a station "
+                         "uses ar and rb) to {iface, src_mac, dst_mac}, one "
+                         "interface per link")
     ap.add_argument("--classical-iface", default=None,
                     help="raw-socket interface for --classical-transport l2 "
                          "(default: --photon-iface, else veth1/veth3 by role)")
@@ -674,9 +679,14 @@ def main(argv=None) -> int:
                      if args.channel_delay == "auto" else int(args.channel_delay))
 
     if args.protocol == "repeater":
+        l2_links = None
         if args.classical_transport == "l2":
-            ap.error("--protocol repeater has no raw-L2 classical backend yet; its "
-                     "three links are TCP. Drop --classical-transport l2 (open item).")
+            # one raw 0x7102 link per interface: the switch forwards by ingress
+            # port, so every chain link has its own NIC pair (see deploy_fabric
+            # add_chain_links). JSON: {"ab": {"iface", "src_mac", "dst_mac"}, ...}
+            if not args.l2_links:
+                ap.error("--protocol repeater --classical-transport l2 needs --l2-links")
+            l2_links = json.loads(args.l2_links)
         from .distributed_repeater import ROLES as _ROLES3
         from .distributed_repeater import run_repeater_node
         loss_p = (0.0 if args.loss == "none"
@@ -702,7 +712,8 @@ def main(argv=None) -> int:
             memory_t1=args.memory_t1,
             # the chain never free-runs, so the global timeline needs only the
             # shared logical clock here -- no coordinator process
-            logical_clock=bool(args.time_authority))
+            logical_clock=bool(args.time_authority),
+            l2_links=l2_links)
         print(json.dumps(result))
         return 0
 
