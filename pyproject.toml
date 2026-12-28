@@ -34,9 +34,14 @@ dev = [
 [project.scripts]
 qfabric-alice = "qne.cli:main_alice"
 qfabric-bob = "qne.cli:main_bob"
+qfabric-node = "qne_sequence.node_runner:main"
+qfabric-time-authority = "qne_sequence.time_authority:main"
 
 [tool.setuptools.packages.find]
-include = ["qne*", "validation*"]
+# qne_sequence (the distributed runtime) lives in qne-sequence/; it needs the
+# [sequence] extra (SeQUeNCe, Python 3.12) to import.
+where = [".", "qne-sequence"]
+include = ["qne", "qne.*", "validation", "validation.*", "qne_sequence", "qne_sequence.*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

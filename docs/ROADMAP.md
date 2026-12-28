@@ -108,7 +108,7 @@ and the netem cost-measurement datasets).
 - ⬜ Parameterized experiment templates (the Kiso config was removed 2026-09-24; `scripts/deploy_fabric.py` is the supported path).
 - ✅ Containerized BMv2 toolchain (`docker/Dockerfile.bmv2`, Ubuntu-based) + GHCR publish workflow; switch can pull a prebuilt image instead of building from source (`QFABRIC_BMV2_IMAGE`).
 - ⬜ One-click parameterized topology template.
-- ✅ Artifact packaging enforces its own guarantee: `scripts/package_artifact.sh` excludes `results/` at any depth plus `CLAUDE.md`, `paper/`, `secrets/`, `.env*` and `*.log`/`*.pcap`, then re-inspects the finished tarball and fails the build if any slipped in (`tar` does not read `.gitignore`).
+- ✅ Artifact versions come from GitHub releases, which the Artifact Manager pulls directly; the release archive holds only tracked files (the earlier `scripts/package_artifact.sh` tarball builder was removed 2026-12-27).
 - ⬜ Artifact submission for reproducibility evaluation.
 
 ---

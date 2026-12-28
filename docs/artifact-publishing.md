@@ -4,19 +4,14 @@ This file records the metadata and steps for sharing QFabric as an artifact on t
 [FABRIC Artifact Manager](https://artifacts.fabric-testbed.net). Keep it in sync so
 re-uploads and new versions stay consistent.
 
-## 1. Build the artifact tarball
+## 1. Cut a GitHub release
 
-```bash
-bash scripts/package_artifact.sh v0.2.0
-# -> dist/qfabric-v0.2.0.tgz   (clean: no .venv, .git, caches, or personal files)
-```
-
-The tarball extracts to a top-level `qfabric/` directory. Run outputs are **not**
-included — notebooks `fabric/01`–`02` record them on a slice, and `04` reads what
-they wrote. The script excludes `results/` at any depth, along with `CLAUDE.md`,
-`paper/`, `secrets/`, `.env*` and any `.log`/`.pcap`, then **re-inspects the finished
-tarball and deletes it with a nonzero exit if any of those slipped in** — `tar` does
-not read `.gitignore`, so the check, not the ignore file, is what enforces this.
+The Artifact Manager pulls a version straight from a GitHub release, so the release is
+the artifact. Tag the commit (`git tag -s v1.1.0`), push the tag, and create the release
+on GitHub. The release archive is built from git, so it contains only tracked files.
+`CLAUDE.md`, `paper/`, `results/`, `cc-usage-log.md`, virtualenvs and secrets are
+untracked or gitignored and never reach it. Run outputs are not included: notebooks
+`fabric/01`–`02` record them on a slice, and `04` reads what they wrote.
 
 ## 2. Artifact metadata
 
@@ -127,11 +122,7 @@ See <code>README.md</code>, <code>docs/SPEC.md</code>, and <code>docs/ROADMAP.md
 
 ## 3. Upload
 
-- **Web UI:** create the artifact with the metadata above, then upload `dist/qfabric-v0.2.0.tgz` as a version (set the version string, e.g. `0.2.0`).
-- **REST API:** `POST /api/artifacts` (metadata) then `POST /api/contents` (multipart `file=@dist/qfabric-v0.2.0.tgz`, `data={artifact:<uuid>, storage_type:fabric, storage_repo:renci}`).
-
-- **fablib:** `fablib.create_artifact(...)` / `fablib.upload_file_to_artifact(...)` from the
-  same configured environment as the notebooks (used for the 0.2.0 upload on 2026-09-27).
+- **Web UI:** open the artifact and add a version from the GitHub release (e.g. `v1.1.0`).
 
 - **QR code:** `docs/fabric-artifact-qr.png` encodes the artifact page
   `https://artifacts.fabric-testbed.net/artifacts/bb8facbe-2c99-40b4-bbf1-034e4b03df5d`
@@ -144,5 +135,6 @@ See <code>README.md</code>, <code>docs/SPEC.md</code>, and <code>docs/ROADMAP.md
 - [ ] `python -m validation.compare validation/scenarios/baseline_1km.yml` reports honestly (uninstalled simulators show SKIPPED, not PASS; <2 backends → INCONCLUSIVE)
 - [ ] `fabric/01`–`04` run in order on a FABRIC slice (01 setup → 02 run → 03 all-scenarios/cross-validation → 04 analysis)
 - [ ] No personal paths/secrets (NetSquid creds come from `NETSQUID_USER`/`NETSQUID_PASS`, not hard-coded)
-- [ ] Tarball excludes `.venv*`, `.git`, caches, `cc-usage-log.md`, `CLAUDE.md` and all run outputs — the build verifies this itself and fails if anything slipped in
+- [ ] `git ls-files` shows no `CLAUDE.md`, `paper/`, `results/`, `cc-usage-log.md`, `.env*` or secrets
+- [ ] Version matches in `pyproject.toml`, `qne/__init__.py`, `CITATION.cff` and the tag
 - [ ] LICENSE (Apache-2.0) and CITATION.cff present
