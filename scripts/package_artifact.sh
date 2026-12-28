@@ -23,14 +23,14 @@
 # Usage:
 #   bash scripts/package_artifact.sh [version]
 # Example:
-#   bash scripts/package_artifact.sh v0.1.0   ->  dist/qfabric-v0.1.0.tgz
+#   bash scripts/package_artifact.sh v1.1.0   ->  dist/qfabric-v1.1.0.tgz
 
 set -euo pipefail
 
 # Stop macOS bsdtar from emitting AppleDouble (._*) resource-fork files.
 export COPYFILE_DISABLE=1
 
-VERSION="${1:-v0.1.0}"
+VERSION="${1:-v1.1.0}"
 PROJECT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PROJECT_NAME="qfabric"
 OUT_DIR="${PROJECT_DIR}/dist"
