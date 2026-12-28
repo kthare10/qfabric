@@ -15,6 +15,11 @@ keywords = ["pass", "passwd", "pwd", "secret", "token", "credential", "key"]
 
 [[rules.allowlists]]
 description = "Ignore obvious placeholders, not real secrets"
+# test the whole match: the rule's first group is just the keyword ("pass"), which
+# gitleaks would otherwise take as the secret, so no placeholder could ever match
+regexTarget = "match"
 regexes = [
   '''['"](\.\.\.|x{3,}|changeme|placeholder|your[_-]?\w+|<[^>]+>|\$\{[^}]+\}|\*{3,}[^'"]*)['"]''',
+  # the marker an earlier history scrub left where a credential was removed
+  '''REMOVED-CREDENTIAL''',
 ]

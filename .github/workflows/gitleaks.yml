@@ -1,7 +1,8 @@
 name: gitleaks
 
 # Defense-in-depth secret scanning: catches secrets even when a contributor's
-# local pre-commit hook isn't installed.
+# local pre-commit hook isn't installed. Runs the gitleaks CLI directly: the
+# gitleaks-action needs a paid license for repositories owned by an organization.
 on:
   push:
   pull_request:
@@ -9,11 +10,17 @@ on:
 jobs:
   scan:
     runs-on: ubuntu-latest
+    env:
+      GITLEAKS_VERSION: 8.30.1   # same release as the pre-commit hook
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0  # full history so gitleaks can scan all commits
-      - name: Run gitleaks
-        uses: gitleaks/gitleaks-action@v2
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Install gitleaks
+        run: |
+          curl -sSfL -o gitleaks.tgz \
+            "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          tar -xzf gitleaks.tgz gitleaks
+          ./gitleaks version
+      - name: Scan history
+        run: ./gitleaks git . --config .gitleaks.toml --redact --verbose --no-banner
