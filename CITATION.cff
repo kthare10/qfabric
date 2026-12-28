@@ -10,7 +10,7 @@ abstract: >-
   distillation, cross-validated against the SeQUeNCe and NetSquid simulators
   on the same slice.
 type: software
-version: "1.2.0"
+version: "1.2.1"
 date-released: "2026-12-28"
 license: Apache-2.0
 repository-code: "https://github.com/fabric-testbed/qfabric"
