@@ -14,7 +14,7 @@ The design bet: *the switch is the fiber*, carrying both "wavelengths". Slices a
 
 All documentation lives in [`docs/`](docs/). New to quantum networking? Start with [`docs/PRIMER.md`](docs/PRIMER.md) (concepts from zero, no code), then [`docs/CONCEPTS.md`](docs/CONCEPTS.md) (concept → code map). [`docs/SPEC.md`](docs/SPEC.md) has the wire formats and protocol messages, [`docs/ASSUMPTIONS.md`](docs/ASSUMPTIONS.md) the modeling assumptions, [`docs/ROADMAP.md`](docs/ROADMAP.md) status and open items, and [`docs/reviews/2026-09-21.md`](docs/reviews/2026-09-21.md) the latest code review.
 
-Repository: <https://github.com/kthare10/qfabric>
+Repository: <https://github.com/fabric-testbed/qfabric>
 
 ## Architecture
 

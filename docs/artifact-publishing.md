@@ -116,7 +116,7 @@ physics; unavailable backends are reported as SKIPPED, never a false pass.</p>
 
 <p><strong>License:</strong> Apache-2.0.
 <strong>Source:</strong>
-<a href="https://github.com/kthare10/qfabric">github.com/kthare10/qfabric</a>.
+<a href="https://github.com/fabric-testbed/qfabric">github.com/fabric-testbed/qfabric</a>.
 See <code>README.md</code>, <code>docs/SPEC.md</code>, and <code>docs/ROADMAP.md</code>.</p>
 ```
 

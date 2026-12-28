@@ -203,7 +203,7 @@ Priority order from the research plan:
 ## Engineering / Hygiene Backlog
 
 - ✅ License (Apache 2.0) + author headers across all source files.
-- ✅ Public GitHub repo with GPG-signed history (github.com/kthare10/qfabric).
+- ✅ Public GitHub repo with GPG-signed history (github.com/fabric-testbed/qfabric).
 - ✅ CI: `pytest` + ruff + simulation-mode cross-validation on every push (`.github/workflows/tests.yml`).
 - ✅ Lint/format gate (`ruff` clean; config + per-file-ignores in `pyproject.toml`).
 - ✅ Pin simulator versions + document install (SeQUeNCe pinned; NetSquid documented; per-node env scripts).

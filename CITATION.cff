@@ -10,10 +10,10 @@ abstract: >-
   distillation, cross-validated against the SeQUeNCe and NetSquid simulators
   on the same slice.
 type: software
-version: "1.1.0"
-date-released: "2026-12-27"
+version: "1.2.0"
+date-released: "2026-12-28"
 license: Apache-2.0
-repository-code: "https://github.com/kthare10/qfabric"
+repository-code: "https://github.com/fabric-testbed/qfabric"
 repository-artifact: "https://artifacts.fabric-testbed.net/"
 keywords:
   - quantum networking

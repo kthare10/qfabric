@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "qfabric-net"
-version = "1.1.0"
+version = "1.2.0"
 description = "Quantum Network Emulation Platform on FABRIC"
 readme = "README.md"
 requires-python = ">=3.9"
@@ -19,6 +19,11 @@ dependencies = [
     "matplotlib>=3.7",
     "pandas>=2.0",
 ]
+
+[project.urls]
+Homepage = "https://github.com/fabric-testbed/qfabric"
+Source = "https://github.com/fabric-testbed/qfabric"
+Issues = "https://github.com/fabric-testbed/qfabric/issues"
 
 [project.optional-dependencies]
 sequence = ["sequence==1.3.1"]  # install into a dedicated Python 3.12 env (scripts/setup_sequence_env.sh)
